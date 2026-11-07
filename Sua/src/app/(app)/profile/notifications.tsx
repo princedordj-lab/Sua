@@ -29,10 +29,26 @@ export default function NotificationSettings() {
   const { getAuthToken } = useApp();
   const pushEnabled = useBooleanSetting(db, "push_enabled");
   const reminderOn = useBooleanSetting(db, "review_reminder_enabled");
+  // Tri-state, not useBooleanSetting: a missing row must read as "not yet
+  // registered" rather than a default. It mirrors `push_registered`, which
+  // records whether the last `POST /me/push-token` actually landed.
+  const [registered, setRegistered] = useState<boolean | null>(null);
   const [time, setTime] = useState(DEFAULT_TIME);
   const [permission, setPermission] = useState<PushPermissionState>("undetermined");
   const [testing, setTesting] = useState(false);
   const [testMessage, setTestMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getSetting(db, "push_registered")
+      .then((value) => {
+        if (!cancelled) setRegistered(value === "1");
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [db]);
 
   const refreshPermission = useCallback(async () => {
     setPermission(await getPushPermissionState());
@@ -76,6 +92,11 @@ export default function NotificationSettings() {
   // generation-finished announce stops; local pushes (the study-ready
   // foreground banner) continue regardless. Enabling is the only place the
   // permission prompt is shown — nothing asks on launch.
+  //
+  // `push_registered` records whether `POST /me/push-token` actually landed.
+  // Storing the Expo token while the POST failed used to dead-end the sample
+  // completion announce: the app trusted a server push that had no row to
+  // deliver to, so the student got neither the push nor the local banner.
   const togglePush = useCallback(
     async (next: boolean) => {
       setTestMessage(null);
@@ -86,9 +107,20 @@ export default function NotificationSettings() {
           const authToken = await getAuthToken();
           if (expoToken && authToken) {
             await setSetting(db, "expo_push_token", expoToken).catch(() => {});
-            await pushApi
-              .registerToken(authToken, expoToken, Platform.OS === "ios" ? "ios" : "android")
-              .catch(() => {});
+            try {
+              await pushApi.registerToken(
+                authToken,
+                expoToken,
+                Platform.OS === "ios" ? "ios" : "android",
+              );
+              await setSetting(db, "push_registered", "1").catch(() => {});
+              setRegistered(true);
+            } catch {
+              // Keep the token (AppContext retries the POST on refresh), but
+              // never claim a registration the server does not have.
+              await setSetting(db, "push_registered", "0").catch(() => {});
+              setRegistered(false);
+            }
             await refreshPermission();
             return;
           }
@@ -123,6 +155,10 @@ export default function NotificationSettings() {
           await profileApi.deletePushToken(authToken, expoToken);
         }
         await setSetting(db, "expo_push_token", "").catch(() => {});
+        // Opt-out also drops the registration claim: announceReady goes back
+        // to the local banner for this device.
+        await setSetting(db, "push_registered", "0").catch(() => {});
+        setRegistered(false);
       } catch {
         // Offline: the local gate keeps this device from receiving pushes;
         // sign-out unregisters the server row, so this never lingers long.
@@ -227,9 +263,11 @@ export default function NotificationSettings() {
                 ? "Off. Turn on to get a push when processing finishes."
                 : permission === "denied"
                   ? "Blocked in system settings. Sua cannot ask again on this device."
-                  : permission === "granted"
-                    ? "Registered on this device."
-                    : "Sua will ask for notification permission."}
+                  : registered === false
+                    ? "This device is saved but not yet registered with the server — it will retry automatically next time you open the app. Finished generations show a banner inside Sua meanwhile."
+                    : permission === "granted"
+                      ? "Registered on this device. Generation-finished pushes will arrive."
+                      : "Sua will ask for notification permission."}
             </Text>
             {permission === "denied" && pushEnabled.value ? (
               <Pressable

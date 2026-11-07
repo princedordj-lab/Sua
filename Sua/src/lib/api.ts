@@ -328,8 +328,11 @@ export const jobsApi = {
       body: JSON.stringify({ noteId, kind }),
     }),
   get: (token: string, id: string) => apiRequest<ServerJob>(`/jobs/${id}`, { token }),
-  latestForNote: (token: string, noteId: string) =>
-    apiRequest<ServerJob | null>(`/jobs/note/${noteId}`, { token }),
+  latestForNote: (token: string, noteId: string, kind?: GenerationKind) =>
+    apiRequest<ServerJob | null>(
+      `/jobs/note/${noteId}${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`,
+      { token },
+    ),
   feedback: (
     token: string,
     input: {

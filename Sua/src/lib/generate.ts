@@ -18,7 +18,7 @@ import {
 import { jobsApi, studyApi } from "./api";
 import { showStudyReady } from "./notifications";
 import type { SQLiteDatabase } from "expo-sqlite";
-import type { AiState, GenerationKind, JobMeta } from "./types";
+import type { AiState, GenerationKind, JobMeta, ServerJob } from "./types";
 
 /**
  * Local-first generation requests.
@@ -46,13 +46,19 @@ type DrainDeps = {
 };
 
 /**
- * Announce a finished generation locally — unless this device registered an
- * Expo push token, in which case the server already pushes the same message
- * when the job completes. Both firing would double-notify the student.
+ * Announce a finished generation locally — unless this device registered its
+ * Expo push token with the server, in which case the server already pushes the
+ * same message when the job completes and a local banner would double-notify.
+ * A stored token alone is not proof of registration: `POST /me/push-token`
+ * failures used to leave the device silently unregistered AND locally muted.
+ * `push_registered` records the POST's outcome, so the answer is honest.
  */
 async function announceReady(deps: DrainDeps, message: string) {
-  const expoToken = await getSetting(deps.db, "expo_push_token").catch(() => null);
-  if (expoToken) return;
+  const [enabled, registered] = await Promise.all([
+    getSetting(deps.db, "push_enabled").catch(() => null),
+    getSetting(deps.db, "push_registered").catch(() => null),
+  ]);
+  if (enabled === "1" && registered === "1") return;
   showStudyReady(message);
 }
 
@@ -348,6 +354,31 @@ function isNotFound(error: unknown) {
   return status === 404 || status === 410;
 }
 
+/**
+ * The one "this kind produced" exit both done paths share: cache the outputs,
+ * mark the local row done and announce (announcement gating lives in
+ * announceReady).
+ */
+async function settleDone(
+  deps: DrainDeps,
+  itemName: { id: number; noteId: string; kind: GenerationKind },
+  jobId: string,
+) {
+  await updateGeneration(deps.db, itemName.id, { state: "done", jobId });
+  if (itemName.kind === "course_reference") {
+    await finishReference(deps, itemName.noteId);
+  } else if (itemName.kind === "lecture_note") {
+    await finishLectureNote(deps, itemName.noteId);
+  } else {
+    await pullStudySet(deps, itemName.noteId);
+  }
+}
+
+/** True for a server job still worth polling (a live run). */
+function isJobLive(state: ServerJob["state"]) {
+  return state === "queued" || state === "running";
+}
+
 async function runOne(
   deps: DrainDeps,
   itemName: {
@@ -355,6 +386,7 @@ async function runOne(
     noteId: string;
     kind: GenerationKind;
     jobId: string | null;
+    manual: boolean;
   },
 ) {
   const token = await deps.getAuthToken();
@@ -366,11 +398,36 @@ async function runOne(
     return false;
   }
   await updateGeneration(deps.db, itemName.id, { state: "active" });
-  await setNoteAiState(deps.db, itemName.noteId, "queued");
 
-  // Submit unless the job row already exists (a resumed poll).
+  // Submit unless the job row already exists (a resumed poll). A row may sit
+  // in the queue without a job id because the app died between marking it
+  // active and the POST reply, or because it was queued offline and the same
+  // run finished on another device. Before re-POSTing such a row, ask the
+  // server for its own job of this kind — re-running a kind the server already
+  // produced would regenerate a note the student merely opened, and POST
+  // /jobs happily re-triggers a completed row.
   let jobId = itemName.jobId;
+  if (!jobId && !itemName.manual) {
+    const latest = await jobsApi
+      .latestForNote(token, itemName.noteId, itemName.kind)
+      .catch(() => null);
+    if (latest?.state === "done") {
+      // Finished work already exists: pull it in and retire the row. No job
+      // is created and nothing is re-spent.
+      await setNoteAiState(deps.db, itemName.noteId, latest.stage);
+      await settleDone(deps, itemName, latest.id);
+      return false;
+    }
+    if (latest && isJobLive(latest.state)) {
+      // The run is live server-side: poll it instead of submitting a second
+      // row onto the same note.
+      jobId = latest.id;
+      await setNoteAiState(deps.db, itemName.noteId, latest.stage);
+      await updateGeneration(deps.db, itemName.id, { state: "active", jobId });
+    }
+  }
   if (!jobId) {
+    await setNoteAiState(deps.db, itemName.noteId, "queued");
     // The server cannot accept a job for a note it has never seen, so the note
     // is pushed (and acknowledged) before the request goes out.
     await pushNoteOrThrow(deps, token, itemName.noteId);
@@ -412,14 +469,7 @@ async function runOne(
       return false;
     }
     if (job.state === "done") {
-      await updateGeneration(deps.db, itemName.id, { state: "done", jobId });
-      if (itemName.kind === "course_reference") {
-        await finishReference(deps, itemName.noteId);
-      } else if (itemName.kind === "lecture_note") {
-        await finishLectureNote(deps, itemName.noteId);
-      } else {
-        await pullStudySet(deps, itemName.noteId);
-      }
+      await settleDone(deps, itemName, jobId);
       return;
     }
     if (job.state === "failed" || job.state === "cancelled") {
@@ -558,11 +608,22 @@ export async function refreshNoteFromServer(
     if (note) {
       await pullCourseNotes(db, token, note.courseId).catch(() => {});
       if (note.noteKind !== "reference") {
-        // No local notification: the pipeline already sent a push.
         await pullStudySet({ db, getAuthToken }, noteId, { notify: false }).catch(
           () => {},
         );
       }
+      // An upload conversion has no local queue row, so nothing else on this
+      // device announces the finish. The server does push the same message,
+      // but only to devices actually registered — announce locally whenever
+      // this one might not be (announceReady makes that call).
+      await announceReady(
+        { db, getAuthToken },
+        job.kind === "course_reference"
+          ? "Your course reference is ready"
+          : job.kind === "lecture_note"
+            ? "Your lecture note is ready"
+            : "Your study set is ready",
+      );
     }
     await setNoteAiState(db, noteId, "ready");
   } else if (job.state === "failed" || job.state === "cancelled") {

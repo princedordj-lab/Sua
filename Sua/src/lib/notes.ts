@@ -403,6 +403,19 @@ const MIGRATIONS: ((db: SQLiteDatabase) => Promise<void>)[] = [
       await db.execAsync("ALTER TABLE notes ADD COLUMN part_index INTEGER");
     }
   },
+  // 15 — generation rows an explicit regenerate tap drives are marked manual.
+  // Every other queue row must adopt the server's own job before submitting:
+  // a row left behind by a killed drain (or by a run that finished on another
+  // device) must not re-POST — re-POSTing re-runs a completed kind, which
+  // rewinds a finished note the moment it is opened.
+  async (db) => {
+    const columns = await db.getAllAsync<{ name: string }>("PRAGMA table_info(generation_queue)");
+    if (!columns.some((column) => column.name === "manual")) {
+      await db.execAsync(
+        "ALTER TABLE generation_queue ADD COLUMN manual INTEGER NOT NULL DEFAULT 0",
+      );
+    }
+  },
 ];
 
 export async function migrateDb(db: SQLiteDatabase) {
@@ -1816,6 +1829,10 @@ export type GenerationQueueItem = {
   // What the server job should produce (passed through on submit).
   kind: GenerationKind;
   jobId: string | null;
+  // True only for a row enqueued by an explicit regenerate tap on a note whose
+  // generation already finished. Any other row adopts the server's job truth
+  // first, so a stale row cannot silently re-spend a finished run.
+  manual: boolean;
   attempts: number;
   error: string | null;
   createdAt: string;
@@ -1829,6 +1846,7 @@ function rowToGeneration(row: Record<string, unknown>): GenerationQueueItem {
     state: row.state as GenerationQueueItem["state"],
     kind: (row.kind as GenerationKind) ?? "study_set",
     jobId: row.job_id == null ? null : String(row.job_id),
+    manual: Number(row.manual ?? 0) === 1,
     attempts: Number(row.attempts),
     error: row.error == null ? null : String(row.error),
     createdAt: String(row.created_at),
@@ -1837,10 +1855,13 @@ function rowToGeneration(row: Record<string, unknown>): GenerationQueueItem {
 }
 
 // One live request per note; re-queuing a failed note replaces the row.
+// `manual` marks an explicit student tap on a note whose generation already
+// finished (a regenerate): only such rows may re-submit a finished kind.
 export async function enqueueGeneration(
   db: SQLiteDatabase,
   noteId: string,
   kind: GenerationKind = "study_set",
+  manual = false,
 ) {
   const now = new Date().toISOString();
   const existing = await db.getFirstAsync<{ id: number }>(
@@ -1850,9 +1871,10 @@ export async function enqueueGeneration(
   if (existing) return existing.id;
   await setNoteAiState(db, noteId, "queued");
   const result = await db.runAsync(
-    "INSERT INTO generation_queue (note_id, kind, state, attempts, created_at, updated_at) VALUES (?, ?, 'queued', 0, ?, ?)",
+    "INSERT INTO generation_queue (note_id, kind, manual, state, attempts, created_at, updated_at) VALUES (?, ?, ?, 'queued', 0, ?, ?)",
     noteId,
     kind,
+    manual ? 1 : 0,
     now,
     now,
   );

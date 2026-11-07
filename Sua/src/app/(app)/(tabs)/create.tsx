@@ -958,8 +958,9 @@ export default function Create() {
         // Choosing "Lecture note" or "Course reference" is a promise: queue the
         // job even when the auto-generate preference is off (that setting only
         // governs captures with no explicit choice). The drain waits for every
-        // segment to upload, so queueing while offline is safe.
-        await enqueueGeneration(db, noteId, jobKindForTarget(opts.target));
+        // segment to upload, so queueing while offline is safe. Manual: an
+        // explicit student choice, submitted directly rather than adopted.
+        await enqueueGeneration(db, noteId, jobKindForTarget(opts.target), true);
       }
       runUploadFlush();
     } catch {
@@ -1197,10 +1198,14 @@ export default function Create() {
       if (shouldGenerate) {
         // Local-first: the note's ai_state flips immediately; the drain call
         // self-gates on connectivity and mirrors pipeline stages to this UI.
+        // Manual: this save is an explicit student action, possibly on a note
+        // whose generation already finished — the drain must submit, not adopt
+        // the server's old finished job as if the run never existed.
         await enqueueGeneration(
           db,
           typedNoteId,
           target ? jobKindForTarget(target) : "study_set",
+          true,
         );
         setAiState("queued");
         void drainGenerationQueue({
@@ -1453,9 +1458,11 @@ export default function Create() {
         target: input.target,
       });
       // The conversion also starts server-side from /complete, but a local queue
-      // row keeps the stage UI live and makes "retry" possible. POST /jobs reuses
-      // the active server job for this note, so the two never duplicate work.
-      await enqueueGeneration(db, noteId, jobKindForTarget(input.target));
+      // row keeps the stage UI live and makes "retry" possible. The drain only
+      // submits after the upload lands, and POST /jobs reuses the active server
+      // job for this note, so the two never duplicate work. Manual: an explicit
+      // destination the student picked is submitted, never adopted.
+      await enqueueGeneration(db, noteId, jobKindForTarget(input.target), true);
       void rememberLastCourse(course.id);
       refreshUploads();
       runUploadFlush();

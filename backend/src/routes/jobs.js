@@ -227,10 +227,17 @@ jobsRouter.get("/:id", async (req, res) => {
 // Latest job for a note (the app polls while the note screen is open).
 jobsRouter.get("/note/:noteId", async (req, res) => {
   const identity = await identityFromRequest(req);
+  const kind = String(req.query?.kind ?? "");
   const job = await withUser(identity.clerkId, async (tx) => {
     await requireUser(tx, identity);
     return tx.job.findFirst({
-      where: { noteId: req.params.noteId },
+      where: {
+        noteId: req.params.noteId,
+        // Additive: a client adopting server truth for one generation kind
+        // (before re-submitting a job-less queue row) must not mistake another
+        // kind's finished row for this one's.
+        ...(kind && KINDS.has(kind) ? { kind } : {}),
+      },
       orderBy: { createdAt: "desc" },
     });
   });
