@@ -321,11 +321,19 @@ export const assetsApi = {
 };
 
 export const jobsApi = {
-  create: (token: string, noteId: string, kind?: GenerationKind) =>
+  // `regenerate` is the only permission to re-run a kind the server already
+  // completed (and even then the server keeps the note body and rebuilds the
+  // study set). Automatic callers never send it.
+  create: (
+    token: string,
+    noteId: string,
+    kind?: GenerationKind,
+    regenerate?: boolean,
+  ) =>
     apiRequest<ServerJob | null>("/jobs", {
       method: "POST",
       token,
-      body: JSON.stringify({ noteId, kind }),
+      body: JSON.stringify({ noteId, kind, regenerate }),
     }),
   get: (token: string, id: string) => apiRequest<ServerJob>(`/jobs/${id}`, { token }),
   latestForNote: (token: string, noteId: string, kind?: GenerationKind) =>

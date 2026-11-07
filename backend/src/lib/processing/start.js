@@ -18,6 +18,7 @@ import {
   PROCESSING_STATES,
   markTrigger,
   materialStates,
+  materialsForKind,
   resetMaterials,
 } from "./state.js";
 import { runDirectProcessing } from "./orchestrator.js";
@@ -167,6 +168,13 @@ export async function startProcessing({ noteId, userId, kind, assetId = null }, 
       (job.lockedUntil && new Date(job.lockedUntil).getTime() > Date.now()) ||
       ["extracting", "ocr_processing", "generating"].includes(job.processingState));
   if (alreadyRunning) return { job, triggered: false, runId: job.runId ?? null, reused: true };
+  // A finished run is finished work: no automatic caller replays a completed
+  // row. Regenerating goes through the POST /jobs regenerate branch, which
+  // resets its materials first; everything that lands here with a completed
+  // row is a re-request and adopts the run instead.
+  if (job.processingState === PROCESSING_STATES.completed) {
+    return { job, triggered: false, runId: job.runId ?? null, reused: true, alreadyComplete: true };
+  }
 
   const result = await triggerProcessing(job, { assetId, db });
   return { job: { ...job, runId: result.runId ?? job.runId }, ...result, reused: false };
@@ -194,12 +202,13 @@ export async function notesAwaitingConversion(clerkId, noteIds) {
       select: {
         id: true,
         userId: true,
+        aiState: true,
         assets: {
           where: { status: "active", task: { in: tasks }, kind: { in: ["image", "document"] } },
           orderBy: { createdAt: "asc" },
           select: { id: true, task: true, kind: true },
         },
-        jobs: { select: { kind: true, state: true } },
+        jobs: { select: { kind: true, state: true, processingState: true, errorCategory: true } },
       },
     }),
   );
@@ -207,6 +216,24 @@ export async function notesAwaitingConversion(clerkId, noteIds) {
   for (const note of rows) {
     const asset = note.assets.find((row) => !hasSettledKind(note.jobs, row.task));
     if (!asset) continue;
+    // The sync tail is the "conversion never started" backstop, not a
+    // regenerate: a note whose run already delivered its outputs is never
+    // started again here, whatever an asset's task still claims. This is the
+    // path that re-spent a finished note — body rewrite included — on every
+    // sync push.
+    if (note.aiState === "ready") continue;
+    // A permanent failure belongs to the student's Try again, not to every
+    // sync push.
+    if (
+      note.jobs.some(
+        (job) =>
+          job.kind === asset.task &&
+          job.processingState === "failed" &&
+          (job.errorCategory ?? "transient") === "permanent",
+      )
+    ) {
+      continue;
+    }
     wanted.push({
       noteId: note.id,
       userId: note.userId,
@@ -218,18 +245,34 @@ export async function notesAwaitingConversion(clerkId, noteIds) {
 }
 
 /**
+ * What an explicit regenerate replaces. A body that already exists is finished
+ * work: a study note regenerates its study set only (summary, flashcards,
+ * quiz) and never rewrites the text the student is reading; a reference is
+ * rebuilt as the sheet itself, because its body is the product.
+ */
+export function regenerateMaterials(kind) {
+  if (kind === "course_reference") return materialsForKind(kind);
+  return ["summary", "flashcards", "quiz"];
+}
+
+/**
  * Retry a failed document (or one material of it).
  *
  * Completed materials are kept: only the failed/pending ones re-run, which is
  * what makes "retry the quiz" cheap and keeps finished notes, summaries and
- * cards intact when a later stage dies.
+ * cards intact when a later stage dies. The regenerate path passes
+ * `materials` instead: an explicit list is reset even when it was done.
  */
-export async function retryProcessing(jobOrId, { material = null } = {}, db = prisma) {
+export async function retryProcessing(
+  jobOrId,
+  { material = null, materials = null } = {},
+  db = prisma,
+) {
   const job =
     typeof jobOrId === "string" ? await db.job.findUnique({ where: { id: jobOrId } }) : jobOrId;
   if (!job) return null;
 
-  const next = resetMaterials(job, { only: material });
+  const next = resetMaterials(job, { only: material, materials });
   const kept = Object.entries(next)
     .filter(([, value]) => value.state === MATERIAL_STATES.done)
     .map(([name]) => name);

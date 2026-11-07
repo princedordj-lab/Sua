@@ -341,17 +341,21 @@ export async function markTrigger(jobId, triggerState, { runId, error = null, db
 
 /**
  * Reset the materials a retry must redo, keeping everything already finished.
+ * `only` targets one material; `materials` targets an explicit list (a
+ * regenerate re-runs the study set — summary, flashcards, quiz — while a body
+ * the student already has is kept done, never rewritten).
  */
-export function resetMaterials(job, { only = null } = {}) {
+export function resetMaterials(job, { only = null, materials = null } = {}) {
   const current = materialStates(job);
+  const targets = materials ? new Set(materials) : only ? new Set([only]) : null;
   const next = {};
   for (const material of MATERIALS) {
-    const keepDone = current[material].state === MATERIAL_STATES.done;
-    const targeted = !only || only === material;
-    next[material] = targeted && !keepDone
+    const redo = targets
+      ? targets.has(material)
+      : current[material].state !== MATERIAL_STATES.done;
+    next[material] = redo
       ? { state: MATERIAL_STATES.pending, error: null, at: null }
       : current[material];
-    if (only && targeted) next[material] = { state: MATERIAL_STATES.pending, error: null, at: null };
   }
   return next;
 }
