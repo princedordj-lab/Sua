@@ -95,10 +95,20 @@ async function sendExpoBatch(messages) {
       const dead = [];
       tickets.forEach((ticket, index) => {
         if (ticket?.status !== "error") return;
-        if (ticket?.details?.error === "DeviceNotRegistered") {
+        const reason = ticket?.details?.error ?? ticket?.message ?? "unknown";
+        // DeviceNotRegistered is delivery cleanup (below); every other ticket
+        // error is a configuration problem — misconfigured FCM credentials,
+        // expired keys, an oversized payload. Silent failure looks identical to
+        // "no push sent", so name it before it hides for weeks.
+        if (ticket?.details?.error !== "DeviceNotRegistered") {
           const token = messages[index]?.to;
-          if (typeof token === "string") dead.push(token);
+          console.warn(
+            `Expo push rejected a message (${reason}) for token ${String(token ?? "").slice(-6)}`,
+          );
+          return;
         }
+        const token = messages[index]?.to;
+        if (typeof token === "string") dead.push(token);
       });
       await forgetExpoTokens(dead);
       return;

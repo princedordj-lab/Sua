@@ -74,7 +74,7 @@ import { splitNotices } from "../../../lib/markdown";
 import { colors } from "../../../config/theme";
 import { usePalette } from "../../../state/appearance";
 import { useApp } from "../../../state/AppContext";
-import type { JobMeta } from "../../../lib/types";
+import type { GenerationKind, JobMeta } from "../../../lib/types";
 
 type ReaderTab = "notes" | "summary" | "cards" | "quiz";
 
@@ -279,6 +279,18 @@ export default function NoteView() {
   // always regenerates as a reference. See generationKindFor().
   const generationKind = generationKindFor(note, lastGeneration?.kind ?? null);
 
+  // What a regenerate tap should ask the server for. A finished study note is
+  // never rewritten wholesale: the body is what the student is reading, so a
+  // run over content that exists re-requests the study set only (summary,
+  // cards, quiz). Re-POSTing the original kind (lecture_note) would rewrite
+  // the body as well. References always rebuild as references.
+  const regenerateKind: GenerationKind =
+    note?.noteKind === "reference"
+      ? "course_reference"
+      : note?.aiState === "ready"
+        ? "study_set"
+        : generationKind;
+
   // A finished (or failed) run has job metadata on the server: pages read,
   // truncation, the fidelity check, and the exact failure message. It is not
   // synced into SQLite, so ask once per state change and keep it in memory.
@@ -346,7 +358,10 @@ export default function NoteView() {
     setRetrying(true);
     setJobError(null);
     try {
-      await enqueueGeneration(db, id, generationKind);
+      // Manual: the student pressed a button. Regenerating a finished kind must
+      // stay possible from this screen while the drain's automatic rescue path
+      // never re-POSTs a finished kind (lib/generate.ts adoptServerJob rules).
+      await enqueueGeneration(db, id, regenerateKind, true);
       await load();
       await drainGenerationQueue({ db, getAuthToken });
     } catch {
@@ -474,14 +489,14 @@ export default function NoteView() {
   };
 
   const emptyStateCopy = useMemo(() => {
-    if (generationKind === "course_reference") {
+    if (regenerateKind === "course_reference") {
       return {
         title: "Make a reference sheet from this?",
         body: "A one-page reference with key terms, formulas and must-know facts. No flashcards or quiz.",
         cta: "Make reference sheet",
       };
     }
-    if (generationKind === "lecture_note") {
+    if (regenerateKind === "lecture_note") {
       return {
         title: "Turn this into study notes?",
         body: "Sua writes a full note from your material, then adds a summary, flashcards and a quiz.",
@@ -493,7 +508,7 @@ export default function NoteView() {
       body: "Your own text stays as written; Sua adds the study set around it.",
       cta: "Generate study set",
     };
-  }, [generationKind]);
+  }, [regenerateKind]);
 
   const sourceMeta = sourceMetaFor(note, jobMeta);
   const sourceLine = sourceMeta
@@ -610,7 +625,7 @@ export default function NoteView() {
               />
             ) : aiActive && note.aiState ? (
               <AiProgressCard
-                label={aiStageLabel(note.aiState, generationKind, {
+                label={aiStageLabel(note.aiState, regenerateKind, {
                   pendingUploads,
                   sourceType: note.sourceType,
                   progress,
@@ -921,11 +936,11 @@ export default function NoteView() {
               Regenerate with AI
             </Text>
             <Text className="text-caption text-ink-soft">
-              {generationKind === "course_reference"
+              {regenerateKind === "course_reference"
                 ? "Rewrite this reference sheet from your upload."
-                : generationKind === "lecture_note"
-                  ? "Rewrite the notes, summary, cards and quiz."
-                  : "Rebuild the summary, cards and quiz."}
+                : regenerateKind === "study_set"
+                  ? "Rebuild the summary, cards and quiz."
+                  : "Rewrite the notes, summary, cards and quiz."}
             </Text>
           </View>
         </Pressable>

@@ -486,10 +486,36 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // released the token, and follow Expo token rollover without a restart.
   // Permission is already granted, so re-registering never prompts; Expo Go and
   // emulators without Play services simply never emit a token.
+  //
+  // `push_registered` records whether the last `POST /me/push-token` actually
+  // landed. The generation-completion announce relies on it: a token stored
+  // while the POST failed used to leave the device muted locally (the server
+  // push was assumed) and unreachable (the server had no row to push to).
+  // `refreshTick` re-runs this on the foreground/refresh request so a failed
+  // registration is retried in the background, once per refresh.
   useEffect(() => {
     if (!isLoaded || !signedInNow || !userId) return;
     let cancelled = false;
     let subscription: { remove: () => void } | null = null;
+    const registerWithServer = async (expoToken: string) => {
+      const token = await getToken().catch(() => null);
+      if (!token) {
+        await setSetting(db, "push_registered", "0").catch(() => {});
+        return false;
+      }
+      try {
+        await pushApi.registerToken(
+          token,
+          expoToken,
+          Platform.OS === "ios" ? "ios" : "android",
+        );
+        await setSetting(db, "push_registered", "1").catch(() => {});
+        return true;
+      } catch {
+        await setSetting(db, "push_registered", "0").catch(() => {});
+        return false;
+      }
+    };
     void (async () => {
       if ((await getSetting(db, "push_enabled")) !== "1" || cancelled) return;
       const stored = await getSetting(db, "expo_push_token").catch(() => null);
@@ -497,32 +523,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const expoToken = await registerForPushAndReport();
         if (expoToken && !cancelled) {
           await setSetting(db, "expo_push_token", expoToken).catch(() => {});
-          const token = await getToken().catch(() => null);
-          if (token) {
-            await pushApi
-              .registerToken(token, expoToken, Platform.OS === "ios" ? "ios" : "android")
-              .catch(() => {});
-          }
+          await registerWithServer(expoToken);
         }
+      } else if (stored && !cancelled) {
+        const registered = (await getSetting(db, "push_registered").catch(() => null)) === "1";
+        if (!registered) await registerWithServer(stored);
       }
       subscription = addPushTokenRefreshListener((expoToken) => {
-        void setSetting(db, "expo_push_token", expoToken).catch(() => {});
-        void getToken()
-          .then((token) => {
-            if (token) {
-              pushApi
-                .registerToken(token, expoToken, Platform.OS === "ios" ? "ios" : "android")
-                .catch(() => {});
-            }
-          })
-          .catch(() => {});
+        void (async () => {
+          await setSetting(db, "expo_push_token", expoToken).catch(() => {});
+          await registerWithServer(expoToken).catch(() => {});
+        })();
       });
     })();
     return () => {
       cancelled = true;
       subscription?.remove();
     };
-  }, [db, getToken, isLoaded, signedInNow, userId]);
+  }, [db, getToken, isLoaded, refreshTick, signedInNow, userId]);
 
   // Daily streak: queue today's open and paint the offline estimate. The
   // network half belongs to the hydration burst (its tail), which posts it
@@ -881,6 +899,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       }
       await setSetting(db, "expo_push_token", "").catch(() => {});
+      // The registration does not survive sign-out either: the next toggled-on
+      // account (or a re-enabled toggle) must register its own row again, and
+      // announceReady must fall back to local banners until then.
+      await setSetting(db, "push_registered", "0").catch(() => {});
       // Last chance to push edits made offline. Bounded so an unreachable API
       // can never hold the sign-out (and the spinner) for the full timeout.
       await Promise.race([
