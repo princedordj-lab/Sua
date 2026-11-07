@@ -2208,6 +2208,7 @@ export default function Create() {
                           : "lecture_note"),
                       { sourceType: noteSourceType ?? "typed", progress: serverProgress },
                     )}
+                    progress={serverProgress}
                   />
                 ) : null}
 

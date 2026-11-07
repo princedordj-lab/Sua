@@ -131,6 +131,11 @@ export default function NoteView() {
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(
     null,
   );
+  // The pipeline's own sentence for the current step ("Combining batch 2 of
+  // 5") — a stage aiStageLabel has no local name for. Cleared alongside the
+  // job diagnostics when the note settles, so a regeneration run starts
+  // without the last run's sentence.
+  const [stageDetail, setStageDetail] = useState<string | null>(null);
   const [tab, setTab] = useState<ReaderTab>("notes");
   const [showOriginal, setShowOriginal] = useState(false);
   // Where this device stopped reading; the reader restores it on open.
@@ -306,6 +311,8 @@ export default function NoteView() {
       if (cancelled || !job) return;
       setJobMeta(job.meta ?? null);
       setJobError(job.error ?? null);
+      // A settled run has no current step; a regeneration starts clean.
+      setStageDetail(null);
     })();
     return () => {
       cancelled = true;
@@ -314,7 +321,8 @@ export default function NoteView() {
 
   // Mirror pipeline stages live while a generation is in flight. Upload
   // conversions have no local queue row, so the server job is the source.
-  // The returned job also carries the long-file progress counter.
+  // The returned job also carries the long-file progress counter and the
+  // pipeline's own step sentence.
   useEffect(() => {
     if (!aiActive) return;
     const timer = setInterval(() => {
@@ -324,6 +332,7 @@ export default function NoteView() {
           if (job?.progressTotal && job.progressTotal > 0) {
             setProgress({ done: job.progressDone ?? 0, total: job.progressTotal });
           }
+          setStageDetail(job?.stageDetail ?? null);
         })
         .catch(() => {})
         .finally(() => {
@@ -629,7 +638,9 @@ export default function NoteView() {
                   pendingUploads,
                   sourceType: note.sourceType,
                   progress,
+                  detail: stageDetail,
                 })}
+                progress={progress}
                 pendingUploads={pendingUploads}
                 onViewUploads={() => router.push("/uploads")}
               />

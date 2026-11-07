@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import { Pressable, Text, View } from "react-native";
+import { useEffect, useMemo, useState } from "react";
+import { Animated, Easing, Pressable, Text, View } from "react-native";
 import {
   AlertTriangle,
   Loader2,
@@ -19,34 +20,128 @@ import { colors } from "../../config/theme";
  * remount, so every class set is stable for the life of the element.
  */
 
+/**
+ * Progress bars for the AI card. One component per mode on purpose (the same
+ * rationale as the per-state cards above): a stage that gains a counter
+ * mid-run must remount the bar, not swap animation drivers on a live view.
+ * The fill animates in width/space only — no `--tw-*` utility is ever added
+ * or removed after first render.
+ */
+
+const TRACK = "h-1.5 w-full overflow-hidden rounded-full bg-ink-soft/15";
+
+/** Glides to the server's real counter on every poll; honest numbers only. */
+function ProgressDeterminate({ done, total }: { done: number; total: number }) {
+  const [trackWidth, setTrackWidth] = useState(0);
+  const width = useMemo(() => new Animated.Value(0), []);
+  const fraction = Math.max(0, Math.min(1, total > 0 ? done / total : 0));
+  useEffect(() => {
+    // Width is a layout property, so this runs on the JS driver; the element
+    // is a 6px bar, far below any frame budget.
+    const animation = Animated.timing(width, {
+      toValue: fraction * trackWidth,
+      duration: 900,
+      easing: Easing.out(Easing.ease),
+      useNativeDriver: false,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [fraction, trackWidth, width]);
+  return (
+    <View
+      className={TRACK}
+      onLayout={(event) => setTrackWidth(event.nativeEvent.layout.width)}
+    >
+      <Animated.View
+        className="h-full rounded-full bg-brand"
+        style={{ width }}
+      />
+    </View>
+  );
+}
+
+/**
+ * A sweep for stages that carry no counter (queued, digest waves, short
+ * documents). Movement without a fake percentage.
+ */
+function ProgressIndeterminate() {
+  const [trackWidth, setTrackWidth] = useState(0);
+  const sweep = useMemo(() => new Animated.Value(0), []);
+  useEffect(() => {
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(sweep, {
+          toValue: 1,
+          duration: 1100,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true, // translateX runs on the native driver
+        }),
+        Animated.timing(sweep, {
+          toValue: 0,
+          duration: 1100,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [sweep]);
+  const translate = sweep.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-(trackWidth * 0.4), trackWidth],
+  });
+  return (
+    <View
+      className={TRACK}
+      onLayout={(event) => setTrackWidth(event.nativeEvent.layout.width)}
+    >
+      <Animated.View
+        className="absolute h-full w-2/5 rounded-full bg-brand"
+        style={{ transform: [{ translateX: translate }] }}
+      />
+    </View>
+  );
+}
+
 /** Shown while the pipeline is working; one sentence, never a fake percentage. */
 export function AiProgressCard({
   label,
   pendingUploads = 0,
   onViewUploads,
+  progress = null,
 }: {
   label: string;
   pendingUploads?: number;
   onViewUploads?: () => void;
+  /** The server job's long-file counter; a determinate bar when it reports one. */
+  progress?: { done: number; total: number } | null;
 }) {
   return (
-    <View className="mt-4 flex-row items-center justify-between gap-2 rounded-card bg-surface p-card shadow-card">
-      <View className="flex-1 flex-row items-center gap-2.5">
-        <Loader2 size={17} color={colors.brand.DEFAULT} />
-        <Text className="flex-1 text-body font-sans-bold text-ink">{label}</Text>
+    <View className="mt-4 rounded-card bg-surface p-card shadow-card">
+      <View className="flex-row items-center justify-between gap-2">
+        <View className="flex-1 flex-row items-center gap-2.5">
+          <Loader2 size={17} color={colors.brand.DEFAULT} />
+          <Text className="flex-1 text-body font-sans-bold text-ink">{label}</Text>
+        </View>
+        {pendingUploads > 0 && onViewUploads ? (
+          <Pressable
+            onPress={onViewUploads}
+            accessibilityRole="link"
+            accessibilityLabel="View upload progress"
+            className="min-h-12 justify-center active:opacity-70"
+          >
+            <Text className="text-caption font-sans-bold text-brand">
+              View uploads
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
-      {pendingUploads > 0 && onViewUploads ? (
-        <Pressable
-          onPress={onViewUploads}
-          accessibilityRole="link"
-          accessibilityLabel="View upload progress"
-          className="min-h-12 justify-center active:opacity-70"
-        >
-          <Text className="text-caption font-sans-bold text-brand">
-            View uploads
-          </Text>
-        </Pressable>
-      ) : null}
+      {progress && progress.total > 1 ? (
+        <ProgressDeterminate done={progress.done} total={progress.total} />
+      ) : (
+        <ProgressIndeterminate />
+      )}
     </View>
   );
 }
