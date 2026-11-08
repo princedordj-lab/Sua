@@ -36,6 +36,7 @@ import {
   MAX_TEXT_CHARS,
 } from "./extract.js";
 import { geminiImageText, geminiOcrBatch } from "./ai.js";
+import { normalizeDocument, ExtractionValidationError } from "./normalization.js";
 import { longDoc, notePipeline, documentRead, llamaParse } from "../config/ai-pipeline.js";
 import {
   createParseJob,
@@ -1076,9 +1077,41 @@ async function extractIntoChunks(asset, bytes, format, deadline, injectedDeps = 
       await failAsset(db, asset.id, "UNREADABLE_FILE");
       return { state: "failed", errorCode: "UNREADABLE_FILE" };
     }
-    segments = result.segments;
+    // Any shape that is not an array becomes a validated-but-empty document:
+    // normalization below fails it honestly (EMPTY_DOCUMENT) instead of a
+    // TypeError escaping the pass.
+    segments = Array.isArray(result.segments) ? result.segments : [];
     headings = result.headings ?? [];
     pagesTotal = result.pageCount || segments.length || 1;
+  }
+
+  // ---- 1b. One normalization pass over every extractor's output -----------
+  // The dedicated layer (lib/normalization.js) validates the payload shape,
+  // cleans whitespace, strips running headers/footers and carries the segment
+  // fields downstream stages consume (`usable` gates the PDF OCR fallback,
+  // `title` carries slide headings). Two pipeline-specific behaviors:
+  //   - empty pages survive (`keepEmptySegments`) so a page waiting for the
+  //     model fallback still gets its row with a true page number;
+  //   - a document with no readable text is a permanent EMPTY_DOCUMENT
+  //     failure — except a scanned PDF, which is exactly what the fallback
+  //     sub-pass below recovers, so it is allowed through
+  //     (`allowEmptyDocument`). The layer's own char cap stays off: this
+  //     pipeline's caps (MAX_PAGES / MAX_SOURCE_CHARS / pass deadline) are
+  //     the authoritative limits and record honest skip notices.
+  try {
+    const normalized = normalizeDocument(
+      { segments },
+      {
+        keepEmptySegments: true,
+        allowEmptyDocument: format === "pdf",
+        maxChars: Number.POSITIVE_INFINITY,
+      },
+    );
+    segments = normalized.segments;
+  } catch (error) {
+    if (!(error instanceof ExtractionValidationError)) throw error;
+    await failAsset(db, asset.id, error.code ?? "EMPTY_DOCUMENT");
+    return { state: "failed", errorCode: error.code ?? "EMPTY_DOCUMENT" };
   }
 
   // ---- 2. Persist pages from asset.nextPage, caps and budget respected ---

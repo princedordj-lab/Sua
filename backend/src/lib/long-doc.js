@@ -479,6 +479,7 @@ export async function mapDigests({ job, groups, courseContext, sourceType, deps 
   if (failedRatio > longDoc.maxFailedChunkRatio) {
     throw new UserFacingError(
       "Too many parts of this file could not be processed. Tap Try again, or upload it by chapter.",
+      { code: "TOO_MANY_FAILED_CHUNKS" },
     );
   }
   const lost = Object.values(failures)
@@ -1305,6 +1306,7 @@ Return ONLY the JSON object.`;
     if (!validation.success) {
       throw new UserFacingError(
         `Generated study pack failed validation (${validation.error}). Tap Try again.`,
+        { code: "VALIDATION_FAILED" },
       );
     }
   }
@@ -1736,6 +1738,7 @@ export async function writeSectionBodies({
     if (Date.now() - startedAt > longDoc.maxJobRuntimeMs) {
       throw new UserFacingError(
         "This file took too long to process. Tap Try again — finished sections are kept.",
+        { code: "RUNTIME_BUDGET_EXCEEDED" },
       );
     }
 
@@ -1781,6 +1784,7 @@ export async function writeSectionBodies({
   if (writes.length && failedWrites.length / writes.length > longDoc.maxFailedSectionRatio) {
     throw new UserFacingError(
       "Too many parts of this file could not be written. Tap Try again, or upload it by chapter.",
+      { code: "TOO_MANY_FAILED_SECTIONS" },
     );
   }
 

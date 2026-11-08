@@ -37,7 +37,8 @@
     "r2:domain:add": "wrangler r2 bucket domain add sua-downloads",
     "r2:upload": "wrangler r2 object put",
     "test:extraction-deps": "tsx scripts/test-extraction-deps-regression.mjs",
-    "test:rescue": "tsx scripts/test-pipeline-recovery.mjs"
+    "test:rescue": "tsx scripts/test-pipeline-recovery.mjs",
+    "test:prepare-material": "tsx scripts/test-prepare-material.mjs"
   },
   "keywords": [],
   "author": "",

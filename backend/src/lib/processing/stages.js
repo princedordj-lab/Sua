@@ -90,6 +90,7 @@ const UNREADABLE_MESSAGES = {
   LLAMA_AUTH: "Document reading is temporarily unavailable. Tap Try again in a few minutes.",
   LLAMA_QUOTA: "Document reading is temporarily unavailable. Tap Try again in a few minutes.",
   EMPTY_DOCUMENT: "There isn't enough readable text in this file to study.",
+  INVALID_EXTRACT_OUTPUT: "There isn't enough readable text in this file to study.",
 };
 
 /** Permanent extraction codes: retrying the same bytes cannot help. */
@@ -100,6 +101,7 @@ const PERMANENT_EXTRACT_CODES = new Set([
   "LLAMA_AUTH",
   "LLAMA_QUOTA",
   "EMPTY_DOCUMENT",
+  "INVALID_EXTRACT_OUTPUT",
   "STORAGE_ERROR",
 ]);
 

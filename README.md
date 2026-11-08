@@ -122,7 +122,7 @@ Sua/
 -   [x] AI Pipeline (Transcribe → Summary → Flashcards → Quiz)
 -   [x] Offline Sync (SQLite ↔ Postgres)
 -   [ ] Billing (Paystack Integration)
--   [ ] Ask Sua Assistant
+-   [X] Ask Sua Assistant
 
 ### V1.5 (Post-Launch)
 -   **Exam Mode:** Countdown timers and adaptive study plans.

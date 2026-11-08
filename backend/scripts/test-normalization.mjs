@@ -179,4 +179,95 @@ console.log("=== Running Normalization Test Suite ===");
   console.log("✓ 10. Word counting accurately calculates words across arbitrary whitespace");
 }
 
+// 11. Empty placeholder pages survive when the caller asks (PDF fallback flow)
+{
+  const input = {
+    segments: [
+      { index: 1, text: "Real text page with enough words to be usable." },
+      { index: 2, text: "" },
+      { index: 3, text: "Another text page." },
+    ],
+  };
+  const result = normalizeDocument(input, { keepEmptySegments: true });
+  assert.equal(result.segments.length, 3, "Placeholder page kept for the OCR fallback");
+  assert.equal(result.segments[1].index, 2);
+  assert.equal(result.segments[1].text, "");
+  assert.equal(result.segments[1].charCount, 0);
+
+  // Default behavior is unchanged: empty segments are dropped.
+  const strict = normalizeDocument(input);
+  assert.equal(strict.segments.length, 2, "Default keeps dropping empty segments");
+
+  // A wholly empty document may be allowed through (a scanned PDF is
+  // recovered by its fallback sub-pass; the caller owns that decision).
+  const allowed = normalizeDocument(
+    { segments: [{ index: 1, text: "" }, { index: 2, text: "   " }] },
+    { keepEmptySegments: true, allowEmptyDocument: true },
+  );
+  assert.equal(allowed.segments.length, 2);
+  assert.equal(allowed.aiReadyText, "");
+  console.log("✓ 11. Empty placeholder pages survive with keepEmptySegments, and an all-empty document can be allowed through");
+}
+
+// 12. Downstream extractor metadata rides through normalization untouched
+{
+  const input = {
+    segments: [
+      { index: 1, text: "Slide body text about kinetic energy.", usable: true, title: "Kinetic Energy" },
+      { index: 2, text: "  a = v^2 / r  ", usable: false, reason: "sparse" },
+    ],
+  };
+  const result = normalizeDocument(input, { keepEmptySegments: true });
+  assert.equal(result.segments[0].usable, true, "usable flag preserved");
+  assert.equal(result.segments[0].title, "Kinetic Energy", "slide title preserved");
+  assert.equal(result.segments[1].usable, false, "unusable flag preserved on a cleaned page");
+  assert.equal(result.segments[1].reason, "sparse", "quality reason preserved");
+  console.log("✓ 12. Extractor metadata (usable, title, reason) rides through normalization");
+}
+
+// 13. Running headers/footers are positional: content repeated mid-page survives
+{
+  const pages = Array.from({ length: 4 }, (_, i) => ({
+    page: i + 1,
+    text: [
+      "University of Ghana - Department of CS", // repeated top edge → strip
+      `Section ${i + 1}: gaze ascent descent`, // unique heading inside the head window
+      "a = v^2 / r", // repeated mid-page: a formula, NOT page furniture
+      "omega = 2 pi / T", // repeated mid-page
+      "F = m v^2 / r", // repeated mid-page
+      `Unique worked example number ${i + 1}.`,
+      `Unique tutorial question ${i + 1}.`, // unique line inside the tail window survives
+      "Prepared by the Department of CS", // repeated tail edge → strip
+    ].join("\n"),
+  }));
+  const result = normalizeDocument({ segments: pages });
+  for (const seg of result.segments) {
+    assert.ok(!seg.text.includes("University of Ghana - Department of CS"), "Running header removed from top edge");
+    assert.ok(!seg.text.includes("Prepared by the Department of CS"), "Running footer removed from bottom edge");
+    assert.ok(seg.text.includes("a = v^2 / r"), "Mid-page formula survives");
+    assert.ok(seg.text.includes("F = m v^2 / r"), "Second mid-page formula survives");
+    assert.ok(seg.text.includes("omega = 2 pi / T"), "Third mid-page formula survives");
+  }
+  assert.match(result.segments[0].text, /Section 1: gaze ascent descent/, "Unique content inside the head window survives");
+  assert.match(result.segments[0].text, /Unique tutorial question 1\./, "Unique content inside the tail window survives");
+  console.log("✓ 13. Header/footer cleaning is positional and never strips mid-page content lines");
+}
+
+// 14. The validation error classifies as a permanent processing failure
+{
+  const { classifyFailure } = await import("../src/lib/processing/errors.js");
+  const error = new ExtractionValidationError("Extracted document has no readable text", {
+    code: "EMPTY_DOCUMENT",
+  });
+  const classified = classifyFailure(error);
+  assert.equal(classified.category, "permanent", "Normalization rejection is permanent: same bytes can't heal");
+  assert.equal(classified.code, "EMPTY_DOCUMENT");
+  assert.equal(
+    classified.safeMessage,
+    "There isn't enough readable text in this file to study.",
+    "A student-facing message rides with the error",
+  );
+  console.log("✓ 14. ExtractionValidationError maps to a permanent failure with a safe message");
+}
+
 console.log("\n=== ALL NORMALIZATION TESTS PASSED! ===");

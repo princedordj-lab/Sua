@@ -265,12 +265,30 @@ export const USER_MESSAGES = {
     "There isn't enough text here to study yet. Add a bit more and try again.",
 };
 
-/** An error whose message is safe to show the student verbatim. */
+/**
+ * An error whose message is safe to show the student verbatim.
+ *
+ * classifyFailure trusts a preset category (lib/processing/errors.js).
+ * Source-content failures — the write sites below pass
+ * `{ category: "permanent", code: … }` — cannot heal by re-running the same
+ * bytes, so they must flag themselves permanent: the automatic resubmit
+ * sweep never re-spends on them, only the student's explicit Try again does.
+ * Call sites omitted from that list intentionally stay categoryless and keep
+ * the resume-friendly transient behaviour (transient AI-failure ratios, the
+ * long-doc runtime budget, model-output validation).
+ *
+ * @param {string} message - Error message safe to display to the user verbatim.
+ * @param {object} [options] - Optional classification options.
+ * @param {"permanent" | "transient" | null} [options.category] - Error classification. Source-content errors (e.g. unreadable, too short, too long) are marked permanent so the automatic resubmit sweep does not re-spend on them.
+ * @param {string | null} [options.code] - Machine-readable error code (e.g., "UNREADABLE_FILE", "SOURCE_TOO_SHORT", "SOURCE_TOO_LONG").
+ */
 export class UserFacingError extends Error {
-  constructor(message) {
+  constructor(message, { category = null, code = null } = {}) {
     super(message);
     this.name = "UserFacingError";
     this.userFacing = true;
+    if (category) this.category = category;
+    if (code) this.code = code;
   }
 }
 

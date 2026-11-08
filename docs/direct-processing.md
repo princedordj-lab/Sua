@@ -175,6 +175,12 @@ Guarantees clean, safe extraction output before AI consumption:
   defensive `asArray` everywhere.
 - `cleanWhitespace`, `cleanRunningHeadersAndFooters`, `formatAiReadyText`,
   `normalizeDocument` (counts, clamps, `truncated`).
+- **All source types (file, image, audio, typed) now pass through `normalizeDocument` in `prepareMaterial`**:
+  - *Payload validation*: enforces structural integrity across all raw extractor payloads and preset sources before any AI consumption, rejecting malformed or empty documents.
+  - *Header/footer stripping*: removes recurring running headers, footers, and page furniture positionally without discarding genuine body content.
+  - *Metadata preservation*: retains source attributes, true page counts, minute lengths, and slide/section labels.
+  - *`longDoc.maxSourceChars` cap*: bounds input length cleanly and sets `meta.truncated = true` whenever content exceeds the safety ceiling.
+  - *Permanent-failure classification*: any unreadable or unparseable source raises an `ExtractionValidationError` that is classified permanently as `UNREADABLE_FILE`, stopping automated sweeps from fruitlessly re-running unusable bytes.
 
 ---
 
