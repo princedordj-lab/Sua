@@ -961,6 +961,9 @@ export default function Create() {
         // segment to upload, so queueing while offline is safe. Manual: an
         // explicit student choice, submitted directly rather than adopted.
         await enqueueGeneration(db, noteId, jobKindForTarget(opts.target), true);
+        // An explicit target starts a run the student asked for; land them on
+        // the job page the same way web does.
+        router.push({ pathname: "/jobs/[noteId]", params: { noteId } });
       }
       runUploadFlush();
     } catch {
@@ -1215,6 +1218,9 @@ export default function Create() {
             void refreshAiState();
           },
         }).catch(() => {});
+        // Web's create page parks the student on the job screen after starting
+        // a run; Sua does the same — the journal stays editable on back.
+        router.push({ pathname: "/jobs/[noteId]", params: { noteId: typedNoteId } });
       }
     } catch {
       setTypedStatus("idle");
@@ -1466,9 +1472,9 @@ export default function Create() {
       void rememberLastCourse(course.id);
       refreshUploads();
       runUploadFlush();
-      // Same destination the web upload panel uses: land on the note's AI
-      // progress instead of making the student hunt for it.
-      router.push({ pathname: "/(app)/note/[id]", params: { id: noteId } });
+      // The web upload panel's destination: the note's job page, where the
+      // pipeline's stages, page counter and every step are visible.
+      router.push({ pathname: "/jobs/[noteId]", params: { noteId } });
     } catch {
       Alert.alert(
         "Couldn’t queue the upload",
@@ -2195,6 +2201,12 @@ export default function Create() {
                     }
                     message={userFacingMessage(summaryGenerationError)}
                     onRetry={retryGeneration}
+                    onViewProgress={() =>
+                      router.push({
+                        pathname: "/jobs/[noteId]",
+                        params: { noteId: typedNoteId },
+                      })
+                    }
                   />
                 ) : null}
 
@@ -2208,6 +2220,13 @@ export default function Create() {
                           : "lecture_note"),
                       { sourceType: noteSourceType ?? "typed", progress: serverProgress },
                     )}
+                    progress={serverProgress}
+                    onViewProgress={() =>
+                      router.push({
+                        pathname: "/jobs/[noteId]",
+                        params: { noteId: typedNoteId },
+                      })
+                    }
                   />
                 ) : null}
 

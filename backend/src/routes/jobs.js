@@ -9,6 +9,7 @@ import {
   ensureProcessingJob,
   needsResubmit,
   processingConfigured,
+  regenerateMaterials,
   retryProcessing,
   startProcessing,
 } from "../lib/processing/start.js";
@@ -127,7 +128,9 @@ async function recoverRow(job) {
 // Enqueue a generation for a note (study set or course reference). Local-first
 // clients call this when connectivity returns or when the student picks a
 // destination after saving. Active (queued/running) jobs dedupe; failed jobs
-// can be re-submitted.
+// can be re-submitted. A completed kind is adopted as-is unless the body
+// carries regenerate:true — only an explicit regenerate may re-spend one, and
+// then only the study set (a note body that exists is never rewritten).
 jobsRouter.post("/", async (req, res) => {
   if (!requirePipeline(res)) return;
   const identity = await identityFromRequest(req);
@@ -137,6 +140,7 @@ jobsRouter.post("/", async (req, res) => {
   if (!KINDS.has(kind)) {
     return res.status(400).json({ error: `kind must be one of: ${[...KINDS].join(", ")}` });
   }
+  const regenerate = req.body?.regenerate === true;
 
   const outcome = await withUser(identity.clerkId, async (tx) => {
     const user = await requireUser(tx, identity);
@@ -167,6 +171,27 @@ jobsRouter.post("/", async (req, res) => {
       { noteId: note.id, userId: user.id, kind },
       tx,
     ).then((result) => result.job);
+
+    if (created.processingState === PROCESSING_STATES.completed) {
+      // A finished kind is finished work. Every automatic POST — an old
+      // client's stale queue row on refresh, a resumed drain — adopts the
+      // completed run instead of replaying it, and the note row is repaired to
+      // ready so a previously rewound copy cannot keep claiming it is
+      // generating. No job is triggered and nothing is re-spent.
+      if (!regenerate) {
+        await tx.note
+          .updateMany({
+            where: { id: note.id, aiState: { not: "ready" } },
+            data: { aiState: "ready" },
+          })
+          .catch(() => {});
+        return { job: created, adopted: true };
+      }
+      // An explicit regenerate. The reset deliberately happens outside this
+      // transaction (it triggers the run); here we only hand back what to redo.
+      return { job: created, regenerate: true, materials: regenerateMaterials(kind) };
+    }
+
     // Mirror the destination immediately; the pipeline re-asserts it when the
     // attempt starts and on finish.
     await tx.note.update({
@@ -180,6 +205,14 @@ jobsRouter.post("/", async (req, res) => {
   });
 
   if (outcome.error) return res.status(outcome.status).json({ error: outcome.error });
+
+  // Adopted: the completed run is the whole answer. No trigger, no rewind.
+  if (outcome.adopted) {
+    return res
+      .status(200)
+      .json({ ...shapeJob(outcome.job), processing: shapeProcessing(outcome.job) });
+  }
+
   const job = outcome.existing ?? outcome.job;
 
   // Cap awareness is warn-only until billing (Milestone 5). `authenticate`
@@ -194,8 +227,15 @@ jobsRouter.post("/", async (req, res) => {
   // Direct orchestrator owns the run. An initiation failure is not fatal: the row stays with
   // triggerState "failed" and `POST /api/jobs/:id/retry` (or the next poll's
   // recovery) re-submits it without creating a second run.
-  const started =
-    !outcome.existing || job.triggerState === "failed"
+  // A regenerate goes through the material reset first (retryProcessing keeps
+  // the notes material done), never through startProcessing, which refuses to
+  // replay a completed row.
+  const started = outcome.regenerate
+    ? await retryProcessing(outcome.job, { materials: outcome.materials }).catch((error) => {
+        console.warn(`regenerate failed for job ${outcome.job.id}: ${error?.message ?? error}`);
+        return null;
+      })
+    : !outcome.existing || job.triggerState === "failed"
       ? await startProcessing({
           noteId: job.noteId,
           userId: job.userId,
@@ -208,8 +248,9 @@ jobsRouter.post("/", async (req, res) => {
   const fresh = started?.job
     ? await prisma.job.findUnique({ where: { id: job.id } })
     : job;
+  const status = outcome.regenerate ? 200 : outcome.existing ? 200 : 201;
   res
-    .status(outcome.existing ? 200 : 201)
+    .status(status)
     .json({ ...shapeJob(fresh ?? job), processing: shapeProcessing(fresh ?? job) });
 });
 

@@ -433,7 +433,10 @@ async function runOne(
     await pushNoteOrThrow(deps, token, itemName.noteId);
     let job;
     try {
-      job = await jobsApi.create(token, itemName.noteId, itemName.kind);
+      // Only a manual row (an explicit student tap on finished work) may ask
+      // the server to re-run a completed kind — and even that regenerates the
+      // study set only, never the note body. Every automatic POST adopts.
+      job = await jobsApi.create(token, itemName.noteId, itemName.kind, itemName.manual);
     } catch (error) {
       // A delete that landed on the server first answers 404; the note is
       // gone, so the request is moot rather than retryable.
