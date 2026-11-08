@@ -631,6 +631,9 @@ export default function NoteView() {
                 retrying={retrying}
                 pendingUploads={pendingUploads}
                 onViewUploads={() => router.push("/uploads")}
+                onViewProgress={() =>
+                  router.push({ pathname: "/jobs/[noteId]", params: { noteId: String(id) } })
+                }
               />
             ) : aiActive && note.aiState ? (
               <AiProgressCard
@@ -643,6 +646,9 @@ export default function NoteView() {
                 progress={progress}
                 pendingUploads={pendingUploads}
                 onViewUploads={() => router.push("/uploads")}
+                onViewProgress={() =>
+                  router.push({ pathname: "/jobs/[noteId]", params: { noteId: String(id) } })
+                }
               />
             ) : null}
 

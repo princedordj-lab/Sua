@@ -109,11 +109,14 @@ export function AiProgressCard({
   label,
   pendingUploads = 0,
   onViewUploads,
+  onViewProgress,
   progress = null,
 }: {
   label: string;
   pendingUploads?: number;
   onViewUploads?: () => void;
+  /** Opens the note's job page (/jobs/:noteId) from Create or a note. */
+  onViewProgress?: () => void;
   /** The server job's long-file counter; a determinate bar when it reports one. */
   progress?: { done: number; total: number } | null;
 }) {
@@ -124,18 +127,32 @@ export function AiProgressCard({
           <Loader2 size={17} color={colors.brand.DEFAULT} />
           <Text className="flex-1 text-body font-sans-bold text-ink">{label}</Text>
         </View>
-        {pendingUploads > 0 && onViewUploads ? (
-          <Pressable
-            onPress={onViewUploads}
-            accessibilityRole="link"
-            accessibilityLabel="View upload progress"
-            className="min-h-12 justify-center active:opacity-70"
-          >
-            <Text className="text-caption font-sans-bold text-brand">
-              View uploads
-            </Text>
-          </Pressable>
-        ) : null}
+        <View className="flex-row items-center gap-3">
+          {onViewProgress ? (
+            <Pressable
+              onPress={onViewProgress}
+              accessibilityRole="link"
+              accessibilityLabel="Check generation progress"
+              className="min-h-12 justify-center active:opacity-70"
+            >
+              <Text className="text-caption font-sans-bold text-brand">
+                Check progress
+              </Text>
+            </Pressable>
+          ) : null}
+          {pendingUploads > 0 && onViewUploads ? (
+            <Pressable
+              onPress={onViewUploads}
+              accessibilityRole="link"
+              accessibilityLabel="View upload progress"
+              className="min-h-12 justify-center active:opacity-70"
+            >
+              <Text className="text-caption font-sans-bold text-brand">
+                View uploads
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
       </View>
       {progress && progress.total > 1 ? (
         <ProgressDeterminate done={progress.done} total={progress.total} />
@@ -143,6 +160,23 @@ export function AiProgressCard({
         <ProgressIndeterminate />
       )}
     </View>
+  );
+}
+
+/**
+ * Just the animated bar, without the sentence — the jobs page already shows
+ * the stage text in its hero, so its pipeline panel hosts the bar alone, the
+ * way the web ProgressBar does.
+ */
+export function AiProgressBar({
+  progress = null,
+}: {
+  progress?: { done: number; total: number } | null;
+}) {
+  return progress && progress.total > 1 ? (
+    <ProgressDeterminate done={progress.done} total={progress.total} />
+  ) : (
+    <ProgressIndeterminate />
   );
 }
 
@@ -157,6 +191,7 @@ export function AiFailedCard({
   retrying = false,
   pendingUploads = 0,
   onViewUploads,
+  onViewProgress,
 }: {
   message: string;
   title: string;
@@ -164,6 +199,8 @@ export function AiFailedCard({
   retrying?: boolean;
   pendingUploads?: number;
   onViewUploads?: () => void;
+  /** Opens the note's job page (/jobs/:noteId) for the run's full detail. */
+  onViewProgress?: () => void;
 }) {
   return (
     <View className="mt-4 rounded-card border border-warning bg-warning-soft p-card">
@@ -174,6 +211,18 @@ export function AiFailedCard({
         </Text>
       </View>
       <Text className="mt-1 text-small leading-5 text-ink-soft">{message}</Text>
+      {onViewProgress ? (
+        <Pressable
+          onPress={onViewProgress}
+          accessibilityRole="link"
+          accessibilityLabel="View generation details"
+          className="mt-2 self-start active:opacity-70"
+        >
+          <Text className="text-small font-sans-bold text-brand">
+            View generation details
+          </Text>
+        </Pressable>
+      ) : null}
       {pendingUploads > 0 && onViewUploads ? (
         <Pressable
           onPress={onViewUploads}
