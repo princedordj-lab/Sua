@@ -226,6 +226,7 @@ npm run test:single-pass     # typed context, study-set condense
 npm run test:long-recovery   # hierarchical reduce resume
 npm run test:merge           # merge durability + budget yield
 npm run test:normalization   # normalization layer & bounds
+npm run test:prepare-material # prepareMaterial normalization integration + permanent taxonomy
 npm run test:recovery        # orchestrator leases, recovery, budget yield
 npm run test:ai              # provider error taxonomy, Retry-After
 npm run test:budget          # invocation budget arithmetic
