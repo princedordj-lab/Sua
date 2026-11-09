@@ -39,8 +39,15 @@ import {
 import {
   USER_MESSAGES,
   UserFacingError,
+  longDoc,
   notePipeline,
 } from "../config/ai-pipeline.js";
+import { normalizeDocument, ExtractionValidationError, pickRawSegments } from "./normalization.js";
+
+/** Permanent source-content failures: retrying the same source cannot help. */
+const PERMANENT_UNREADABLE = { category: "permanent", code: "UNREADABLE_FILE" };
+const PERMANENT_TOO_SHORT = { category: "permanent", code: "SOURCE_TOO_SHORT" };
+const PERMANENT_TOO_LONG = { category: "permanent", code: "SOURCE_TOO_LONG" };
 
 const MIME_BY_FORMAT = {
   m4a: "audio/mp4",
@@ -387,10 +394,11 @@ async function documentSegments(asset, deps, onScan) {
     };
   }
   if (asset.format !== "pdf") {
+    const rawSegs = pickRawSegments(extracted);
     return {
-      segments: extracted.segments,
+      segments: rawSegs.length ? rawSegs : (extracted.segments ?? []),
       truncated: extracted.truncated,
-      pageCount: extracted.pageCount,
+      pageCount: extracted.pageCount || rawSegs.length || 1,
     };
   }
 
@@ -401,7 +409,9 @@ async function documentSegments(asset, deps, onScan) {
   // page that renders blank.
   const segments = [];
   let scans = 0;
-  for (const segment of extracted.segments) {
+  const rawSegments = pickRawSegments(extracted);
+  const extractedSegments = rawSegments.length ? rawSegments : (extracted.segments ?? []);
+  for (const segment of extractedSegments) {
     const quality = classifyPageText(segment.text, { minChars: notePipeline.ocrMinChars });
     if (quality.usable) {
       segments.push({ ...segment, text: quality.text });
@@ -519,7 +529,9 @@ export async function assembleSource(note, deps) {
     }
   }
 
-  if (!segments.length) throw new UserFacingError(USER_MESSAGES.unreadable);
+  if (!segments.length) {
+    throw new UserFacingError(USER_MESSAGES.unreadable, PERMANENT_UNREADABLE);
+  }
 
   const rawText = buildTranscript(segments);
   // Extraction can succeed and still yield nothing usable (a blank scan, an
@@ -528,6 +540,7 @@ export async function assembleSource(note, deps) {
   if (rawText.replace(/\s+/g, "").length < notePipeline.minSourceChars) {
     throw new UserFacingError(
       sourceType === "typed" ? USER_MESSAGES.tooShort : USER_MESSAGES.unreadable,
+      sourceType === "typed" ? PERMANENT_TOO_SHORT : PERMANENT_UNREADABLE,
     );
   }
   return {
@@ -562,6 +575,7 @@ function cleanPageLines(segments) {
   if (segments.length < 3) return segments;
   const counts = new Map();
   for (const segment of segments) {
+    if (!segment || typeof segment.text !== "string") continue;
     const seen = new Set();
     for (const line of segment.text.split("\n")) {
       const key = line.trim().toLowerCase();
@@ -579,6 +593,7 @@ function cleanPageLines(segments) {
   if (!repeated.size) return segments;
   return segments.map((segment) => {
     const original = segment.text;
+    if (typeof original !== "string") return segment;
     const filtered = original
       .split("\n")
       .filter((line) => !repeated.has(line.trim().toLowerCase()))
@@ -594,6 +609,7 @@ function cleanPageLines(segments) {
 }
 
 function cleanSegmentText(value, sourceType) {
+  if (typeof value !== "string") return "";
   if (sourceType === "typed") return value.trim();
   let output = value.replace(PAGE_NUMBER_LINE, "");
   for (const [pattern, replacement] of FILLER) {
@@ -608,7 +624,13 @@ function cleanSegmentText(value, sourceType) {
 }
 
 export function cleanSegments(segments, sourceType) {
-  const withoutRunning = sourceType === "file" ? cleanPageLines(segments) : segments;
+  // Normalization's output is trusted, but this pass also accepts preset and
+  // hand-built sources: a malformed array or a non-object entry must never
+  // become a TypeError.
+  const list = Array.isArray(segments)
+    ? segments.filter((segment) => segment && typeof segment === "object")
+    : [];
+  const withoutRunning = sourceType === "file" ? cleanPageLines(list) : list;
   return withoutRunning
     .map((segment) => ({
       ...segment,
@@ -991,7 +1013,15 @@ function structureProblems(body, kind) {
  * sources, labelled source text for short ones) plus the metadata the caller
  * stores on the job.
  */
-export async function prepareMaterial({ note, kind, courseContext, deps, source: presetSource }) {
+export async function prepareMaterial({
+  note,
+  kind,
+  courseContext,
+  deps,
+  source: sourceArg,
+  presetSource: presetArg,
+}) {
+  const presetSource = sourceArg ?? presetArg;
   const meta = {
     promptVersion: PROMPT_VERSION,
     sourceType: null,
@@ -1025,21 +1055,53 @@ export async function prepareMaterial({ note, kind, courseContext, deps, source:
   await countedDeps.setStage("reading");
   await countedDeps.assertAlive?.();
   const source = presetSource ?? (await assembleSource(note, countedDeps));
+  if (!source.segments && (source.pages || source.sections || source.blocks)) {
+    source.segments = pickRawSegments(source);
+  }
   meta.sourceType = source.sourceType;
-  meta.truncated = source.truncated;
   meta.pageCount = source.pageCount;
   meta.minutes = source.minutes;
+
+  // ---- One normalization pass over every source shape ----------------------
+  // Documents, recordings, images, typed text and preset (eval harness)
+  // sources all meet the same validation-and-cleanup contract here: the
+  // payload shape is validated, control/unicode noise and whitespace are
+  // cleaned, and running header/footer lines are stripped positionally.
+  // The layer's cap is this pipeline's own bound (longDoc.maxSourceChars),
+  // so truncation past the bound is recorded in meta, never tightened
+  // beneath what the condenser / map-reduce path is allowed to read. Empty
+  // inputs cannot occur — assembleSource already enforces minSourceChars —
+  // so a validation error here means a broken preset payload.
+  try {
+    const normalised = normalizeDocument(
+      source.segments ? { segments: source.segments } : source,
+      {
+        keepEmptySegments: false,
+        allowEmptyDocument: false,
+        maxChars: longDoc.maxSourceChars,
+      },
+    );
+    source.segments = normalised.segments;
+    source.rawText = buildTranscript(normalised.segments);
+    source.transcript = source.rawText;
+    meta.truncated = normalised.truncated || Boolean(source.truncated);
+  } catch (error) {
+    if (!(error instanceof ExtractionValidationError)) throw error;
+    throw new UserFacingError(USER_MESSAGES.unreadable, PERMANENT_UNREADABLE);
+  }
 
   if (
     kind === "course_reference" &&
     source.sourceType === "file" &&
     source.pageCount > notePipeline.maxReferencePages
   ) {
-    throw new UserFacingError(USER_MESSAGES.tooLong);
+    throw new UserFacingError(USER_MESSAGES.tooLong, PERMANENT_TOO_LONG);
   }
 
   const cleanedSegments = cleanSegments(source.segments, source.sourceType);
-  if (!cleanedSegments.length) throw new UserFacingError(USER_MESSAGES.unreadable);
+  if (!cleanedSegments.length) {
+    throw new UserFacingError(USER_MESSAGES.unreadable, PERMANENT_UNREADABLE);
+  }
   const cleaned =
     source.sourceType === "recording" && notePipeline.aiCleanupRecordings
       ? cleanSegments(
@@ -1049,10 +1111,10 @@ export async function prepareMaterial({ note, kind, courseContext, deps, source:
       : cleanedSegments;
 
   const short =
-    (source.sourceType === "file" &&
+    ((source.sourceType === "file" || source.sourceType === "image") &&
       (source.pageCount <= notePipeline.shortSourcePages ||
         source.rawText.length <= notePipeline.shortSourceChars)) ||
-    (source.sourceType === "recording" &&
+    ((source.sourceType === "recording" || source.sourceType === "audio") &&
       source.minutes <= notePipeline.shortSourceMinutes) ||
     source.sourceType === "typed";
   const chunks = short ? [] : splitChunks(cleaned);

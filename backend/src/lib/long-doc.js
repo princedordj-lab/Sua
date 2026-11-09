@@ -335,9 +335,12 @@ export async function mapDigests({ job, groups, courseContext, sourceType, deps 
   // chunker already scales up to maxChunkChars, so more groups than the cap
   // means the file genuinely needs splitting into chapters.
   if (groups.length > longDoc.maxChunksPerJob) {
+    // The shape of the source cannot change on a retry: a smaller upload is
+    // the only way past the cap, so auto-resuming would re-hit the same wall.
     throw new UserFacingError(
       `This file is too long for one pass (${groups.length} parts; the limit is ${longDoc.maxChunksPerJob}). ` +
         "Upload it in chapters — for example pages 1-150, then the rest.",
+      { category: "permanent", code: "SOURCE_TOO_LONG" },
     );
   }
 
@@ -479,6 +482,7 @@ export async function mapDigests({ job, groups, courseContext, sourceType, deps 
   if (failedRatio > longDoc.maxFailedChunkRatio) {
     throw new UserFacingError(
       "Too many parts of this file could not be processed. Tap Try again, or upload it by chapter.",
+      { code: "TOO_MANY_FAILED_CHUNKS" },
     );
   }
   const lost = Object.values(failures)
@@ -1305,6 +1309,7 @@ Return ONLY the JSON object.`;
     if (!validation.success) {
       throw new UserFacingError(
         `Generated study pack failed validation (${validation.error}). Tap Try again.`,
+        { code: "VALIDATION_FAILED" },
       );
     }
   }
@@ -1736,6 +1741,7 @@ export async function writeSectionBodies({
     if (Date.now() - startedAt > longDoc.maxJobRuntimeMs) {
       throw new UserFacingError(
         "This file took too long to process. Tap Try again — finished sections are kept.",
+        { code: "RUNTIME_BUDGET_EXCEEDED" },
       );
     }
 
@@ -1781,6 +1787,7 @@ export async function writeSectionBodies({
   if (writes.length && failedWrites.length / writes.length > longDoc.maxFailedSectionRatio) {
     throw new UserFacingError(
       "Too many parts of this file could not be written. Tap Try again, or upload it by chapter.",
+      { code: "TOO_MANY_FAILED_SECTIONS" },
     );
   }
 
@@ -1965,7 +1972,14 @@ export async function runLongDocJob({ job, note, kind, clerkId, deps, source: pr
     sections = [{ id: "s1", title: "", startPage: 1, endPage: Math.max(1, lastPage) }];
   }
   const groups = groupRowsIntoChunks({ rows: source.rows, sections });
-  if (!groups.length) throw new UserFacingError("Couldn't read text from this file. Try a clearer PDF or re-upload.");
+  if (!groups.length) {
+    // Same verdict extraction gives an unreadable file: the same bytes cannot
+    // yield groups on a retry, so only the student's Try again re-spends.
+    throw new UserFacingError(
+      "Couldn't read text from this file. Try a clearer PDF or re-upload.",
+      { category: "permanent", code: "UNREADABLE_FILE" },
+    );
+  }
 
   const truncated = (note.assets ?? [])
     .filter((asset) => asset.kind === "document")

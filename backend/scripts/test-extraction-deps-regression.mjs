@@ -493,4 +493,120 @@ function makeMockDb(initialAssets = [], initialJobs = []) {
   console.log("✓ 8. Failed extraction does not incorrectly proceed to generation");
 }
 
+// ---------------------------------------------------------------------------
+// 9. Extractor payloads pass through the normalization layer before chunk rows
+// ---------------------------------------------------------------------------
+{
+  const db = makeMockDb([
+    { id: "asset-malformed", kind: "document", status: "active", format: "docx", extractState: "running" },
+  ]);
+
+  // A shapeless payload fails the asset permanently — no malformed object can
+  // sneak into source chunks, and the code maps to a permanent job failure.
+  const outcome = await runExtractionPass("asset-malformed", 10_000, {
+    db,
+    readAssetBytes: async () => Buffer.from("docx"),
+    llamaParseEnabled: () => false,
+    extractDocument: async () => ({ segments: null, pageCount: 0 }),
+    extractEmbeddedImages: async () => [],
+  });
+  assert.equal(outcome.state, "failed");
+  assert.equal(outcome.errorCode, "EMPTY_DOCUMENT");
+  const asset = db.assets.get("asset-malformed");
+  assert.equal(asset.extractState, "failed");
+  assert.equal(asset.extractErrorCode, "EMPTY_DOCUMENT");
+
+  // The stage translates the asset code into an honest permanent job failure
+  // with the student-facing message.
+  await assert.rejects(
+    () =>
+      extractStage({ jobId: null, assetId: "asset-malformed" }, {
+        db,
+        runExtractionPass: async () => ({}),
+      }),
+    (error) =>
+      error.code === "EMPTY_DOCUMENT" &&
+      error.category === "permanent" &&
+      error.safeMessage === "There isn't enough readable text in this file to study.",
+    "EMPTY_DOCUMENT must surface as a permanent failure with a safe message",
+  );
+  console.log("✓ 9. A malformed extractor payload fails the asset permanently with a safe message");
+}
+
+// ---------------------------------------------------------------------------
+// 10. Running headers/footers are stripped before chunk rows are written
+// ---------------------------------------------------------------------------
+{
+  const db = makeMockDb([
+    { id: "asset-doc-header", kind: "document", status: "active", format: "docx", extractState: "running" },
+  ]);
+
+  const pages = Array.from({ length: 4 }, (_, i) => ({
+    index: i + 1,
+    title: `Section ${i + 1}`,
+    text: [
+      "DEPARTMENT OF PHYSICS -- LECTURE NOTES", // repeated top edge → stripped
+      `Opening body ${i + 1} about centripetal acceleration.`,
+      "a = v^2 / r", // repeated mid-page body line: content, survives
+      `Deep body ${i + 1} on the worked example.`,
+      "omega = 2 pi / T", // repeated mid-page body line: content, survives
+      `Closing body ${i + 1} on the same idea.`,
+      "DEPARTMENT OF PHYSICS -- LECTURE NOTES", // repeated tail edge → stripped
+    ].join("\n"),
+  }));
+
+  const outcome = await runExtractionPass("asset-doc-header", 10_000, {
+    db,
+    readAssetBytes: async () => Buffer.from("docx"),
+    llamaParseEnabled: () => false,
+    extractDocument: async () => ({ segments: pages, pageCount: 4 }),
+    extractEmbeddedImages: async () => [],
+  });
+  assert.equal(outcome.state, "done");
+
+  const rows = db.chunkRows;
+  assert.equal(rows.size, 4, "one chunk per page");
+  for (const [index, row] of rows.entries()) {
+    assert.ok(!row.text.includes("DEPARTMENT OF PHYSICS"), "Running header/footer line stripped from stored text");
+    assert.ok(row.text.includes("a = v^2 / r"), "Repeated mid-page formula survives into the stored chunk");
+    assert.ok(row.text.includes("Opening body"), "Body content preserved");
+    // The docx extractor strips slide titles from the body; even with the
+    // title field present, persisted text keeps them via the withTitle rule.
+    assert.ok(row.text.includes(`Section ${index.split(":")[1]}`), "Slide title kept in the stored text");
+  }
+  console.log("✓ 10. Stored chunk rows contain normalized text: page furniture stripped, content kept");
+}
+
+// ---------------------------------------------------------------------------
+// 11. Empty PDF placeholder pages keep their rows with true page numbers
+// ---------------------------------------------------------------------------
+{
+  const db = makeMockDb([
+    { id: "asset-placeholder", kind: "document", status: "active", format: "pdf", extractState: "running" },
+  ]);
+
+  const outcome = await runExtractionPass("asset-placeholder", 10_000, {
+    db,
+    readAssetBytes: async () => Buffer.from("%PDF-1.4"),
+    extractPdfPages: async () => ({
+      segments: [
+        { index: 1, label: "p. 1", text: "Readable text page one with enough words for classification.", usable: true },
+        { index: 2, label: "p. 2", text: "", usable: false },
+        { index: 3, label: "p. 3", text: "Readable text page three with enough words for classification.", usable: true },
+      ],
+      pageCount: 3,
+    }),
+    geminiOcrBatch: async () => [],
+    uploadToLlamaCloud: async () => ({}),
+  });
+  assert.equal(outcome.state, "done");
+
+  const byIndex = new Map([...db.chunkRows.values()].map((row) => [row.index, row]));
+  assert.deepEqual([...byIndex.keys()].sort((a, b) => a - b), [1, 2, 3], "placeholder page keeps its true page number");
+  assert.equal(byIndex.get(2).text, "", "placeholder text stays empty for the OCR fallback");
+  assert.equal(byIndex.get(2).status, "pending", "placeholder page is pending, not done");
+  assert.equal(byIndex.get(1).status, "done", "usable local page is done");
+  console.log("✓ 11. Empty placeholder pages keep their rows with true page numbers and pending status");
+}
+
 console.log("\n=== ALL EXTRACTION INJECTION REGRESSION CHECKS PASSED! ===");
