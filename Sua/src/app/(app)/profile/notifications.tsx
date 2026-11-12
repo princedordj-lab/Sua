@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Alert, AppState, Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import { ArrowLeft, Bell, Clock3 } from "lucide-react-native";
+import { ArrowLeft, Bell, BellRing, Clock3 } from "lucide-react-native";
 import { router } from "expo-router";
 import { useSQLiteContext } from "expo-sqlite";
 import { useApp } from "../../../state/AppContext";
@@ -28,6 +28,7 @@ export default function NotificationSettings() {
   const db = useSQLiteContext();
   const { getAuthToken } = useApp();
   const pushEnabled = useBooleanSetting(db, "push_enabled");
+  const progressEnabled = useBooleanSetting(db, "progress_notifications");
   const reminderOn = useBooleanSetting(db, "review_reminder_enabled");
   // Tri-state, not useBooleanSetting: a missing row must read as "not yet
   // registered" rather than a default. It mirrors `push_registered`, which
@@ -294,6 +295,25 @@ export default function NotificationSettings() {
             {testMessage ? (
               <Text className="text-small leading-5 text-ink-soft">{testMessage}</Text>
             ) : null}
+          </View>
+        </View>
+
+        <View className="mt-4 gap-2 rounded-card bg-surface p-2 shadow-card">
+          <SwitchRow
+            Icon={BellRing}
+            title="While Sua works"
+            subtitle="Quiet updates while a note is read, written and turned into cards — and a clear notice if something fails."
+            value={progressEnabled.value}
+            onChange={(next) => void progressEnabled.update(next)}
+          />
+          <View className="px-card pb-3">
+            <Text className="text-small leading-5 text-ink-soft">
+              {!progressEnabled.value
+                ? "Off. Only the study-set ready announce and the daily reminder will notify."
+                : permission === "denied"
+                  ? "Blocked in system settings. Allow notifications for Sua to see these updates."
+                  : "On. Each step pings at most once, with no sound. Tap one to open the note it belongs to."}
+            </Text>
           </View>
         </View>
 

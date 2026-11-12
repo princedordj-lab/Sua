@@ -15,6 +15,9 @@ const DEFAULT_ON: Record<string, boolean> = {
   // screen, never on launch.
   push_enabled: false,
   review_reminder_enabled: false,
+  // Progress pings default on: they are quiet (no sound channel) and the OS
+  // permission is the real gate; the switch exists to silence them.
+  progress_notifications: true,
 };
 
 export function settingOn(key: string, value: string | null): boolean {

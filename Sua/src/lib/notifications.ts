@@ -1,6 +1,8 @@
 import * as Notifications from "expo-notifications";
 import Constants from "expo-constants";
+import type { SQLiteDatabase } from "expo-sqlite";
 import { Linking, Platform } from "react-native";
+import { getSetting } from "./notes";
 
 /**
  * Push notifications (Android-first; iOS compiles but is untested until an
@@ -19,6 +21,7 @@ import { Linking, Platform } from "react-native";
 export const STUDY_CHANNEL = "study";
 export const GENERAL_CHANNEL = "general";
 export const STUDY_REMINDERS_CHANNEL = "study-reminders";
+export const PROGRESS_CHANNEL = "progress";
 // Legacy daily-reminder channel: Android channels cannot be upgraded in place
 // (a channel created with DEFAULT importance stays DEFAULT on devices that
 // already made it), so the reminder moved to `study-reminders` (HIGH,
@@ -107,6 +110,22 @@ export async function ensureGeneralChannel() {
   }
 }
 
+// No `sound`: DEFAULT importance stays silent on Android 8+, and iOS callers
+// pass `sound: false` through the content. Progress pings fire mid-work; the
+// finished announce keeps its chirp on the study channel.
+export async function ensureProgressChannel() {
+  if (Platform.OS !== "android") return;
+  try {
+    await Notifications.setNotificationChannelAsync(PROGRESS_CHANNEL, {
+      name: "While Sua works",
+      description: "Progress while a note is being read, written and turned into cards.",
+      importance: Notifications.AndroidImportance.DEFAULT,
+    });
+  } catch {
+    // Channel setup is Android-only and non-fatal.
+  }
+}
+
 export async function ensureStudyRemindersChannel() {
   if (Platform.OS !== "android") return;
   try {
@@ -141,6 +160,8 @@ export type LocalNotificationInput = {
   at?: Date;
   /** Repeat every day at this local time; takes precedence over `at`. */
   daily?: { hour: number; minute: number };
+  /** Chirp on iOS; Android lets the channel decide. Defaults to true. */
+  sound?: boolean;
   /** Android channel id; iOS ignores this. */
   channelId?: string;
 };
@@ -152,13 +173,14 @@ export async function scheduleLocalNotification({
   data,
   at,
   daily,
+  sound = true,
   channelId,
 }: LocalNotificationInput): Promise<string | null> {
   try {
     const content: Notifications.NotificationContentInput = {
       title,
       ...(body ? { body } : {}),
-      sound: true,
+      ...(sound ? { sound: true } : {}),
       ...(data ? { data } : {}),
     };
 
@@ -386,4 +408,48 @@ export async function scheduleDailyReviewReminder(timeOfDay: string) {
 
 export async function cancelDailyReviewReminder() {
   await cancelScheduledNotification(DAILY_REMINDER_ID);
+}
+
+const notifiedJobEvents = new Set<string>();
+
+export type JobEventInput = {
+  title: string;
+  body: string;
+  /** Route the tap opens (NotificationObserver reads data.path). */
+  path: string;
+  /** Chirp + the study channel for events the student should act on. */
+  sound?: boolean;
+};
+
+/**
+ * One quiet ping per event key, per process. Every "what's happening" notice —
+ * an upload landing, a pipeline milestone, a failure — funnels through here so
+ * the toggle (`progress_notifications`), the OS permission check and the
+ * dedupe live in one place. Keyed events that fail to schedule are not
+ * marked, so the next attempt can still deliver them.
+ */
+export async function notifyJobEvent(
+  db: SQLiteDatabase,
+  key: string,
+  { title, body, path, sound = false }: JobEventInput,
+): Promise<void> {
+  if (notifiedJobEvents.has(key)) return;
+  try {
+    const stored = await getSetting(db, "progress_notifications").catch(() => null);
+    // Missing row = on (the settings hook treats it the same way).
+    if (stored === "0") return;
+    if (!(await Notifications.getPermissionsAsync()).granted) return;
+    if (sound) await ensureStudyChannel();
+    else await ensureProgressChannel();
+    const scheduled = await scheduleLocalNotification({
+      title,
+      body,
+      data: { path },
+      sound,
+      channelId: sound ? STUDY_CHANNEL : PROGRESS_CHANNEL,
+    });
+    if (scheduled !== null) notifiedJobEvents.add(key);
+  } catch {
+    // A progress ping must never break a drain or an upload flush.
+  }
 }
