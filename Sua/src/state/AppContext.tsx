@@ -20,6 +20,8 @@ import {
   getSetting,
   listNotes,
   listLocalCourses,
+  hasPendingNoteDelete,
+  pendingSyncCount,
   pullCourseNotes,
   pullTombstones,
   purgeCourseLocally,
@@ -36,7 +38,7 @@ import { writeOnboardedCache } from "../lib/onboarding-cache";
 import { flushUploads } from "../lib/uploads";
 import { drainGenerationQueue, reconcileAiOutputs } from "../lib/generate";
 import { flushStudyProgress } from "../lib/progress";
-import { addPushTokenRefreshListener, registerForPushAndReport } from "../lib/notifications";
+import { addPushTokenRefreshListener, notifyJobEvent, registerForPushAndReport } from "../lib/notifications";
 import {
   EMPTY_APP_STREAK,
   localDayKey,
@@ -905,9 +907,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
       await setSetting(db, "push_registered", "0").catch(() => {});
       // Last chance to push edits made offline. Bounded so an unreachable API
       // can never hold the sign-out (and the spinner) for the full timeout.
+      // Two attempts: the wipe below destroys sync_queue, so a sync that
+      // failed once would silently drop a just-queued delete — and with the
+      // local tombstone gone too, the note would fully resurrect on the next
+      // sign-in. A retry only helps when the first failure was fast (offline
+      // refusals, a 503); the race still caps the whole thing at 5 s.
       await Promise.race([
         getToken()
-          .then((token) => (token ? syncPendingNotes(db, token) : null))
+          .then((token) => {
+            if (!token) return null;
+            return syncPendingNotes(db, token).catch(() =>
+              syncPendingNotes(db, token).catch(() => {}),
+            );
+          })
           .catch(() => {}),
         new Promise((resolve) => setTimeout(resolve, 5_000)),
       ]);
@@ -1110,7 +1122,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
     // push simply leaves the delete queued for the next reconnect pass.
     const token = await getToken().catch(() => null);
     if (!token || !userId) return;
-    await syncPendingNotes(db, token).catch(() => {});
+    // Bounded extra passes while rows remain: a pass that threw left the queue
+    // untouched (the durable queue retries on the next reconnect/foreground
+    // trigger), and a run snapshots the queue when it starts, so a delete
+    // enqueued behind a still-running pass needs its own pass to be sent.
+    // Without this the deletion would wait for the next trigger — until then
+    // the server (the web, another device) still shows the note.
+    for (let pass = 0; pass < 3; pass += 1) {
+      try {
+        await syncPendingNotes(db, token);
+      } catch {
+        break;
+      }
+      const pending = await pendingSyncCount(db).catch(() => 0);
+      if (!pending) break;
+    }
+    // The delete could not be sent (offline, or the server refused): say so
+    // once instead of leaving the student to discover the note still showing
+    // on the web or another device. notifyJobEvent no-ops when progress
+    // notices are toggled off or permission is missing, and dedupes per key.
+    if (await hasPendingNoteDelete(db).catch(() => false)) {
+      void notifyJobEvent(db, "delete-pending", {
+        title: "Deletion waiting to sync",
+        body: "The note is gone on this device and will be removed from your account when this sync finishes.",
+        path: "/courses",
+      });
+    }
     await pullTombstones(db, token, userId).catch(() => {});
   }, [db, getToken, userId]);
 
