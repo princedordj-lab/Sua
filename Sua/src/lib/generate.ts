@@ -16,7 +16,8 @@ import {
   type Note as NoteRow,
 } from "./notes";
 import { jobsApi, studyApi } from "./api";
-import { showStudyReady } from "./notifications";
+import { isNoteFocused } from "./focused-note";
+import { notifyJobEvent, showStudyReady } from "./notifications";
 import type { SQLiteDatabase } from "expo-sqlite";
 import type { AiState, GenerationKind, JobMeta, ServerJob } from "./types";
 
@@ -60,6 +61,62 @@ async function announceReady(deps: DrainDeps, message: string) {
   ]);
   if (enabled === "1" && registered === "1") return;
   showStudyReady(message);
+}
+
+function jobEventTitle(kind: GenerationKind) {
+  return kind === "course_reference"
+    ? "Working on your reference"
+    : kind === "lecture_note"
+      ? "Working on your lecture notes"
+      : "Working on your study set";
+}
+
+/**
+ * One stage sentence as the banner body, always through aiStageLabel so a
+ * banner and the note screen's progress card never disagree about what Sua is
+ * doing. Suppressed while that note's card is on screen (the card already
+ * shows it); dedupe and the toggle live in notifyJobEvent.
+ */
+async function notifyStageMilestone(
+  deps: DrainDeps,
+  item: { noteId: string; kind: GenerationKind },
+  job: Pick<ServerJob, "stage" | "stageDetail" | "progressDone" | "progressTotal">,
+  key: string,
+  title: string,
+) {
+  if (isNoteFocused(item.noteId)) return;
+  await notifyJobEvent(deps.db, key, {
+    title,
+    body: aiStageLabel(job.stage, item.kind, {
+      detail: job.stageDetail ?? null,
+      progress:
+        job.progressTotal && job.progressTotal > 0
+          ? { done: job.progressDone ?? 0, total: job.progressTotal }
+          : null,
+    }),
+    path: `/note/${item.noteId}`,
+  });
+}
+
+/**
+ * A failed run is actionable, so it chirps and opens the note's failed card
+ * (the Try again affordance lives there). Keyed with the attempt count so a
+ * retry that fails again is announced again.
+ */
+async function notifyGenerationFailed(
+  db: SQLiteDatabase,
+  noteId: string,
+  attempts: number,
+  message?: string | null,
+) {
+  if (isNoteFocused(noteId)) return;
+  const note = await getNote(db, noteId).catch(() => null);
+  await notifyJobEvent(db, `failed:${noteId}:${attempts}`, {
+    title: note?.title ? `Couldn't finish "${note.title}"` : "Sua couldn't finish this note",
+    body: message || "Tap to try again. This didn't use your monthly allowance.",
+    path: `/note/${noteId}`,
+    sound: true,
+  });
 }
 
 /**
@@ -456,6 +513,11 @@ async function runOne(
     });
   }
 
+  // Two quiet milestones per run: "it started" and "it's finishing". A
+  // resumed poll (adopting a job already live on the server) only ever sends
+  // the finishing one — never a stale "started" for work already under way.
+  let announcedStart = false;
+  let announcedFinishing = false;
   for (let poll = 0; poll < MAX_POLLS; poll += 1) {
     let job;
     try {
@@ -481,6 +543,26 @@ async function runOne(
     // Mirror the pipeline stage into the note so the UI updates live.
     await setNoteAiState(deps.db, itemName.noteId, job.stage);
     deps.onNoteChange?.(itemName.noteId);
+    if (!announcedStart && job.stage !== "queued") {
+      announcedStart = true;
+      await notifyStageMilestone(
+        deps,
+        itemName,
+        job,
+        `started:${itemName.noteId}`,
+        jobEventTitle(itemName.kind),
+      );
+    }
+    if (!announcedFinishing && job.stage === "making_cards") {
+      announcedFinishing = true;
+      await notifyStageMilestone(
+        deps,
+        itemName,
+        job,
+        `finishing:${itemName.noteId}`,
+        "Almost there",
+      );
+    }
     await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
   }
   return true;
@@ -496,6 +578,7 @@ async function drainGenerationQueueNow({ db, getAuthToken, onNoteChange }: Drain
       await updateGeneration(db, item.id, { state: "failed", error: GENERIC_FAILURE });
       await setNoteAiState(db, item.noteId, "failed");
       onNoteChange?.(item.noteId);
+      await notifyGenerationFailed(db, item.noteId, item.attempts, item.error);
       continue;
     }
     // Conversion jobs read the uploaded asset, so they must wait until every
@@ -517,6 +600,7 @@ async function drainGenerationQueueNow({ db, getAuthToken, onNoteChange }: Drain
         });
         await setNoteAiState(db, item.noteId, "failed");
         onNoteChange?.(item.noteId);
+        await notifyGenerationFailed(db, item.noteId, item.attempts, GENERIC_FAILURE);
       }
       continue;
     }
@@ -539,6 +623,7 @@ async function drainGenerationQueueNow({ db, getAuthToken, onNoteChange }: Drain
       if (fatal || nextAttempts >= MAX_ATTEMPTS) {
         await setNoteAiState(db, item.noteId, "failed");
         onNoteChange?.(item.noteId);
+        await notifyGenerationFailed(db, item.noteId, nextAttempts, message);
       }
     }
   }

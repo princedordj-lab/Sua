@@ -15,6 +15,8 @@ import {
 } from "./notes";
 import type { UploadKind, UploadQueueItem } from "./notes";
 import { drainGenerationQueue } from "./generate";
+import { isNoteFocused } from "./focused-note";
+import { notifyJobEvent } from "./notifications";
 
 // The upload allowlist, mirroring web/lib/uploads.ts and the server's
 // ALLOWED_FORMATS (backend/src/routes/uploads.js). Keep the three lists in sync.
@@ -302,6 +304,31 @@ async function uploadOne(
       error: null,
     });
     announce({ ...item, state: "uploaded", sentBytes: size, progress: 100 });
+    // The note's LAST upload landing is the moment processing actually starts:
+    // /complete kicked off the conversion, so say so once (deduped by
+    // notifyJobEvent across a multi-segment recording). Suppressed while the
+    // note's own screen is showing the waiting card.
+    if (!isNoteFocused(item.noteId)) {
+      const remaining = await db
+        .getFirstAsync<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM upload_queue WHERE note_id = ? AND state IN ('pending','uploading')",
+          item.noteId,
+        )
+        .catch(() => null);
+      if (remaining && remaining.n === 0) {
+        const subject =
+          item.kind === "audio"
+            ? "Your recording is on the server"
+            : item.kind === "image"
+              ? "Your photo is on the server"
+              : "Your document is on the server";
+        await notifyJobEvent(db, `uploaded:${item.noteId}`, {
+          title: subject,
+          body: "Sua is working on it now.",
+          path: `/note/${item.noteId}`,
+        });
+      }
+    }
     // Documents come back with their extracted text (server-side parsing);
     // mirror it into the local note so it reads without another round trip.
     if (asset.extractedText && item.kind !== "audio") {

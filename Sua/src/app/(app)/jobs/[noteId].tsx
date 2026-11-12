@@ -29,6 +29,7 @@ import {
   userFacingMessage,
   GENERIC_FAILURE,
 } from "../../../lib/generate";
+import { markNoteFocused } from "../../../lib/focused-note";
 import { jobsApi } from "../../../lib/api";
 import { colors } from "../../../config/theme";
 import type { AiState, GenerationKind, ServerJob } from "../../../lib/types";
@@ -70,6 +71,10 @@ export default function JobStatus() {
       void loadLocal();
     }, [loadLocal]),
   );
+
+  // The stage list lives here: suppress progress banners for this note while
+  // the screen is focused (focused-note).
+  useFocusEffect(useCallback(() => markNoteFocused(noteId), [noteId]));
 
   // Live poll while the run is alive. The server job is the source for the
   // stage sentence, the page counter and the heartbeat; the local row covers

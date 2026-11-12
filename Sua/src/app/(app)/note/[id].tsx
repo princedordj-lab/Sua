@@ -70,6 +70,7 @@ import {
   sourceMetaFor,
   userFacingMessage,
 } from "../../../lib/generate";
+import { markNoteFocused } from "../../../lib/focused-note";
 import { splitNotices } from "../../../lib/markdown";
 import { colors } from "../../../config/theme";
 import { usePalette } from "../../../state/appearance";
@@ -209,6 +210,10 @@ export default function NoteView() {
       };
     }, [load]),
   );
+
+  // This screen shows the live progress card: suppress progress banners for
+  // this note while it is focused (focused-note).
+  useFocusEffect(useCallback(() => markNoteFocused(id), [id]));
 
   // Reading position is device-local UI state: it never touches the note row
   // or sync, so paging cannot create or modify a Note record.

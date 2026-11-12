@@ -27,6 +27,7 @@ import {
 } from "expo-image-picker";
 import { ImageManipulator, SaveFormat } from "expo-image-manipulator";
 import { Directory, File, Paths } from "expo-file-system";
+import NetInfo from "@react-native-community/netinfo";
 import { EnrichedMarkdownTextInput } from "react-native-enriched-markdown";
 import type {
   EnrichedMarkdownTextInputInstance,
@@ -112,6 +113,8 @@ import {
 } from "../../../lib/generate";
 import { jobsApi } from "../../../lib/api";
 import { flushUploads, formatBytes, validateUpload } from "../../../lib/uploads";
+import { markNoteFocused } from "../../../lib/focused-note";
+import { notifyJobEvent } from "../../../lib/notifications";
 import {
   ensureCameraPermission,
   ensureMicPermission,
@@ -708,6 +711,11 @@ export default function Create() {
     }, [db]),
   );
 
+  // The editor shows this note's progress card while generation runs, so
+  // progress banners for it are suppressed (focused-note), screen focus
+  // tracked — tab screens stay mounted while another tab is open.
+  useFocusEffect(useCallback(() => markNoteFocused(typedNoteId), [typedNoteId]));
+
   // Quiet-save a beat after the last keystroke, so an app switch, screen
   // lock, or crash never loses what was typed. The snapshot comparison keeps
   // a save in flight from marking newer edits as clean.
@@ -949,6 +957,18 @@ export default function Create() {
       segmentMsRef.current = 0;
       setUsedRecordings((count) => count + 1);
       setRecordPhase("saved");
+      // Recorded offline? Say plainly where the take is instead of leaving a
+      // silent queue: it uploads and processes the moment connectivity is back
+      // (the drain and upload flush run on the reconnect tick). One ping per
+      // session, never repeated.
+      const net = await NetInfo.fetch().catch(() => null);
+      if (!net?.isConnected) {
+        void notifyJobEvent(db, `rec-saved:${session.id}`, {
+          title: "Recording saved on this device",
+          body: "It will upload and process when you're back online.",
+          path: `/note/${noteId}`,
+        });
+      }
       if (savedTimer.current) clearTimeout(savedTimer.current);
       savedTimer.current = setTimeout(() => {
         setRecordPhase("idle");
