@@ -660,6 +660,19 @@ export async function isNotePendingSync(db: SQLiteDatabase, noteId: string) {
   return Boolean(row);
 }
 
+/**
+ * A queued delete is the one change whose delay is user-visible: until it is
+ * sent, the server (the web, another device) still shows the note. Upserts
+ * have the "Waiting to sync" badge on the note row; a delete has no row left
+ * to carry one, so callers surface it through this check instead.
+ */
+export async function hasPendingNoteDelete(db: SQLiteDatabase) {
+  const row = await db.getFirstAsync<{ id: number }>(
+    "SELECT id FROM sync_queue WHERE entity = 'note' AND operation = 'delete' LIMIT 1",
+  );
+  return Boolean(row);
+}
+
 export async function countNotesBySource(
   db: SQLiteDatabase,
   sourceType: Note["sourceType"],
@@ -713,20 +726,47 @@ export async function purgeCourseLocally(db: SQLiteDatabase, courseId: string) {
 // and conflicts adopt the newer server copy (see the timestamp guard in the
 // backend sync route).
 //
-// Serialised per database: the queue is snapshotted per call, so two overlapping
-// passes could otherwise deliver an upsert that was queued before a delete
-// *after* the delete, resurrecting the note server-side.
-const activeSyncs = new WeakMap<SQLiteDatabase, Promise<number>>();
+// Serialised per database, as a FIFO chain rather than a join-the-active-run:
+// a run snapshots the queue when it *starts*, so a caller whose op was
+// enqueued mid-run (a delete queued while a hydration burst is still pulling)
+// must not be handed that run's promise — its delete would never be sent and
+// the server (the web, another device, a reinstall) would keep showing the
+// note until some later trigger. Instead the caller waits for the chain tail
+// and then either joins a run that started after everything queued so far or
+// starts a pass of its own; both necessarily snapshot its op.
+//
+// `syncChains` holds the promise every caller returned, so a later caller
+// never chains off anything older than an earlier caller's own decision;
+// `activeSyncRuns` holds the run actually executing right now, which is what
+// the join-or-start decision reads.
+const syncChains = new WeakMap<SQLiteDatabase, Promise<unknown>>();
+const activeSyncRuns = new WeakMap<SQLiteDatabase, Promise<number>>();
+
+function startSyncRun(db: SQLiteDatabase, token: string) {
+  const run = syncPendingNotesNow(db, token);
+  activeSyncRuns.set(db, run);
+  const clearActiveRun = () => {
+    if (activeSyncRuns.get(db) === run) activeSyncRuns.delete(db);
+  };
+  void run.then(clearActiveRun, clearActiveRun);
+  return run;
+}
 
 export function syncPendingNotes(db: SQLiteDatabase, token: string) {
-  const active = activeSyncs.get(db);
-  if (active) return active;
-  const run = syncPendingNotesNow(db, token);
-  activeSyncs.set(db, run);
-  const clearActiveSync = () => {
-    if (activeSyncs.get(db) === run) activeSyncs.delete(db);
-  };
-  void run.then(clearActiveSync, clearActiveSync);
+  const previous = syncChains.get(db) ?? Promise.resolve();
+  const run = previous
+    .catch(() => {})
+    .then((): Promise<number> | number => {
+      // A run still marked active here started after this call enqueued its
+      // op: every run started before this call is encoded in `previous` and
+      // has settled, and each run's clear reaction is registered before any
+      // later chained callback, so nothing stale is left in the slot.
+      // Joining it is therefore equivalent to starting a fresh pass.
+      const active = activeSyncRuns.get(db);
+      if (active) return active;
+      return startSyncRun(db, token);
+    });
+  syncChains.set(db, run);
   return run;
 }
 
