@@ -10,6 +10,12 @@ import { llamaParse, longDoc } from "../src/config/ai-pipeline.js";
 import { llamaParseEnabled, llamaParseEligible } from "../src/lib/llamaparse.js";
 import { extractStage } from "../src/lib/processing/stages.js";
 import { runDirectProcessing } from "../src/lib/processing/orchestrator.js";
+import { docExtraction } from "../src/config/extraction.js";
+
+// Regression coverage for the provider-first path and its dependency injection.
+// That path is still shipped as the DOC_EXTRACT_ENGINE=legacy rollback; the
+// dedicated engine (the default) is covered by npm run test:documents.
+docExtraction.engine = "legacy";
 
 console.log("=== Extraction Dependency Injection & Pipeline Regression Suite ===");
 

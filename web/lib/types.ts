@@ -68,6 +68,7 @@ export type AiState =
   | "queued"
   | "reading"
   | "reading_scans"
+  | "normalizing"
   | "digesting"
   | "merging"
   | "writing"

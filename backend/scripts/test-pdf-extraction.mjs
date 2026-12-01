@@ -26,6 +26,12 @@ import {
   runExtractionPass,
 } from "../src/lib/extraction.js";
 import { llamaParse, longDoc } from "../src/config/ai-pipeline.js";
+import { docExtraction } from "../src/config/extraction.js";
+
+// This suite is the regression coverage for the provider-first path, which stays
+// available as the DOC_EXTRACT_ENGINE=legacy rollback. The dedicated engine
+// (the default) has its own suite: npm run test:documents.
+docExtraction.engine = "legacy";
 
 console.log("=== PDF extraction (local-first) test suite ===");
 

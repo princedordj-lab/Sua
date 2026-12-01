@@ -716,7 +716,7 @@ function UploadPanel({
               <CloudUpload size={28} />
             </span>
             <h2>Drop a PDF, slide deck or photo here</h2>
-            <p>PDF, PPTX, DOCX, TXT, JPG, PNG, WebP or audio — up to 25 MB.</p>
+            <p>PDF, PPTX, DOCX, CSV, TXT, JPG, PNG, WebP or audio - up to 25 MB.</p>
             <Button variant="secondary" onClick={() => inputRef.current?.click()} type="button">
               Choose a file
             </Button>

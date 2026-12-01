@@ -513,6 +513,8 @@ export function stageLabel(stage?: string) {
       return "Reading source";
     case "reading_scans":
       return "Reading scans";
+    case "normalizing":
+      return "Preparing material";
     case "digesting":
       return "Digesting";
     case "merging":

@@ -38,6 +38,13 @@ import {
 import { geminiImageText, geminiOcrBatch } from "./ai.js";
 import { normalizeDocument, ExtractionValidationError } from "./normalization.js";
 import { longDoc, notePipeline, documentRead, llamaParse } from "../config/ai-pipeline.js";
+import { docExtraction } from "../config/extraction.js";
+import {
+  createPdfRenderer as createDedicatedPdfRenderer,
+  extractDocument as extractDocumentDedicated,
+  isBlankImage as isBlankRenderedPage,
+  ocrPage as ocrPageDedicated,
+} from "./documents/index.js";
 import {
   createParseJob,
   getParseJob,
@@ -85,6 +92,14 @@ export const extractionDeps = {
   createParseJob,
   getParseJob,
   getParseResult,
+  // Dedicated document extraction (lib/documents/*). Injectable so the offline
+  // checks can run the whole dedicated pass without a PDF, an Office file or
+  // an OCR model.
+  docExtraction,
+  extractDocumentDedicated,
+  createDedicatedPdfRenderer,
+  ocrPageDedicated,
+  isBlankRenderedPage,
 };
 
 
@@ -261,6 +276,284 @@ export async function readLocalPdfPages(asset, bytes, injectedDeps = {}) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Dedicated document extraction (DOC_EXTRACT_ENGINE=dedicated — the default)
+// ---------------------------------------------------------------------------
+
+/**
+ * Read a document with the dedicated, format-specific extractors.
+ *
+ * This pass is deliberately not page-resumable like the provider path: every
+ * parser runs locally and costs no quota, so the whole file is produced in one
+ * invocation and written in one transaction (staged chunk rows would only buy
+ * a second parse of the same bytes). The only unbounded stage is OCR, which is
+ * capped per file and per pass exactly like the legacy fallback.
+ *
+ * `extractProvider` records which engine produced the rows, which is what makes
+ * a switch back to legacy (or forward again) reset the asset instead of mixing
+ * two extractors' rows in one note.
+ */
+async function runDedicatedPass(asset, bytes, format, deadline, deps) {
+  const db = deps.db;
+  const settings = deps.docExtraction ?? docExtraction;
+  const started = Date.now();
+
+  const result = await deps.extractDocumentDedicated({
+    bytes,
+    format,
+    filename: asset.publicId ?? asset.id,
+    deadline,
+  });
+
+  if (!result?.ok) {
+    const code = result?.error?.code ?? "UNREADABLE_FILE";
+    warn(
+      "DEDICATED_EXTRACT",
+      `asset ${asset.id} format=${format} code=${code}${result?.error?.detail ? ` detail=${result.error.detail}` : ""}`,
+    );
+    await failAsset(db, asset.id, code);
+    return { state: "failed", errorCode: code };
+  }
+
+  const pages = Array.isArray(result.pages) ? result.pages : [];
+  const sourceRows = pages.map((page) => {
+    const text = String(page.text ?? "").trim();
+    return {
+      assetId: asset.id,
+      userId: asset.userId,
+      index: page.index,
+      label: page.label ?? null,
+      startPage: page.startPage ?? page.index,
+      endPage: page.endPage ?? page.index,
+      text,
+      hash: sha1(text),
+      // An empty PDF page is a scan until rendered: the OCR sub-pass claims it.
+      // Every other empty page has nothing to read and stays settled.
+      status: format === "pdf" && !text ? "pending" : "done",
+    };
+  });
+
+  const headingRow = result.headings?.length
+    ? {
+        assetId: asset.id,
+        userId: asset.userId,
+        index: -1,
+        text: "",
+        hash: sha1(JSON.stringify(result.headings)),
+        status: "done",
+        digest: { headings: result.headings },
+      }
+    : null;
+
+  const engineTag = `dedicated:${result.method ?? "local"}`;
+  const compat = pages
+    .map((page) => (page.label ? `## ${page.label}\n\n${page.text}` : String(page.text ?? "")))
+    .join("\n\n")
+    .slice(0, MAX_TEXT_CHARS)
+    .trim();
+
+  await db.$transaction(async (tx) => {
+    // Always rebuild: this pass produced the file's full page list, so anything
+    // stored by an earlier engine (or an interrupted earlier run) is stale.
+    await tx.sourceChunk.deleteMany({ where: { assetId: asset.id } });
+    if (headingRow) await tx.sourceChunk.create({ data: headingRow });
+    if (sourceRows.length) await tx.sourceChunk.createMany({ data: sourceRows });
+    await tx.asset.update({
+      where: { id: asset.id },
+      data: {
+        extractProvider: engineTag,
+        extractState: "running",
+        pagesTotal: pages.length,
+        pagesDone: pages.length,
+        nextPage: pages.length + 1,
+        truncated: Boolean(result.truncated),
+        extractErrorCode: null,
+        extractedText: compat || null,
+        ocrPages: 0,
+        // Provider state from an older engine must not park this asset behind a
+        // poll that will never happen.
+        providerNextPollAt: null,
+        providerJobId: null,
+        providerStatus: null,
+      },
+    });
+  });
+
+  let ocr = { ocrPages: 0, blankPages: 0, unrecoveredPages: 0, skippedPages: 0 };
+  if (format === "pdf" && settings.ocrEngine === "tesseract") {
+    ocr = await recoverScannedPagesDedicated({ asset, bytes, deadline, deps });
+  } else if (format === "pdf" && settings.ocrEngine === "gemini") {
+    // Previous behaviour, kept as an explicit fallback switch.
+    ocr = {
+      ocrPages: 0,
+      blankPages: 0,
+      unrecoveredPages: 0,
+      skippedPages: 0,
+      ...(await recoverUnreadablePages({
+        asset,
+        bytes,
+        deadline,
+        ocrPagesDone: 0,
+        deps,
+      })),
+    };
+  } else if (format === "pdf") {
+    // OCR switched off: an unread page stays pending on purpose, and the file is
+    // reported as incomplete so the note never claims to have read everything.
+    const pending = await db.sourceChunk
+      .count({ where: { assetId: asset.id, status: "pending", index: { gt: 0 } } })
+      .catch(() => 0);
+    ocr = { ocrPages: 0, blankPages: 0, unrecoveredPages: 0, skippedPages: pending };
+  }
+
+  const truncated = Boolean(result.truncated) || ocr.unrecoveredPages > 0 || ocr.skippedPages > 0;
+
+  await db.asset.update({
+    where: { id: asset.id },
+    data: {
+      extractState: "done",
+      pagesTotal: pages.length,
+      pagesDone: pages.length,
+      nextPage: pages.length + 1,
+      ocrPages: ocr.ocrPages,
+      truncated,
+      extractErrorCode: null,
+    },
+  });
+
+  console.log(
+    `[extract] stage=dedicated asset=${asset.id} format=${result.format ?? format} method=${result.method} pages=${pages.length} headings=${result.headings?.length ?? 0} ocr=${ocr.ocrPages} blank=${ocr.blankPages} unread=${ocr.unrecoveredPages} skipped=${ocr.skippedPages} chars=${compat.length} state=done truncated=${truncated} ms=${Date.now() - started}`,
+  );
+
+  return {
+    state: "done",
+    pagesDone: pages.length,
+    pagesTotal: pages.length,
+    ocrPages: ocr.ocrPages,
+    blankPages: ocr.blankPages,
+    unrecoveredPages: ocr.unrecoveredPages,
+    skippedPages: ocr.skippedPages,
+    truncated,
+    dedicated: true,
+  };
+}
+
+/**
+ * OCR the PDF pages whose embedded text was unusable.
+ *
+ * Rendering happens once per page on a single shared proxy; a page proved blank
+ * is settled without spending OCR time, a page the engine read is stored, and a
+ * page it could not read is failed honestly instead of looping the job forever.
+ * The file-level cap (`DOC_OCR_MAX_PAGES` / longDoc.ocrMaxPages) and the pass
+ * deadline both stop the loop, and leftover pages are reported as truncated.
+ */
+async function recoverScannedPagesDedicated({ asset, bytes, deadline, deps }) {
+  const db = deps.db;
+  const settings = deps.docExtraction ?? docExtraction;
+  const empty = { ocrPages: 0, blankPages: 0, unrecoveredPages: 0, skippedPages: 0 };
+
+  const pending = await db.sourceChunk.findMany({
+    where: { assetId: asset.id, status: "pending", index: { gt: 0 } },
+    orderBy: { index: "asc" },
+    select: { index: true },
+  });
+  if (!pending.length) return empty;
+
+  const budget = Math.max(0, settings.ocrMaxPages - (asset.ocrPages ?? 0));
+  if (!budget) return { ...empty, skippedPages: pending.length };
+
+  let renderer;
+  try {
+    renderer = await deps.createDedicatedPdfRenderer({ bytes, deadline });
+  } catch (error) {
+    warn("OCR_RENDER", `asset ${asset.id}: ${error?.message ?? error}`);
+    return { ...empty, skippedPages: pending.length };
+  }
+
+  const started = Date.now();
+  let processed = 0;
+  let blankPages = 0;
+  let unrecoveredPages = 0;
+  let skippedPages = 0;
+
+  const settle = (index, data) =>
+    db.sourceChunk
+      .update({
+        where: { assetId_index: { assetId: asset.id, index } },
+        data,
+      })
+      .catch(() => {});
+
+  try {
+    for (const row of pending) {
+      if (processed >= budget || Date.now() > deadline) {
+        skippedPages += 1;
+        continue;
+      }
+      const image = await renderer.render(row.index, settings.ocrPageScale);
+      if (!image) {
+        // Unrenderable is not "empty": leave it pending so a later pass retries.
+        skippedPages += 1;
+        continue;
+      }
+      const blankCheck = typeof deps.isBlankRenderedPage === "function"
+        ? deps.isBlankRenderedPage
+        : isBlankRenderedPage;
+      if (await blankCheck(image)) {
+        // A blank page is read: it carries no text and costs no OCR.
+        blankPages += 1;
+        processed += 1;
+        await settle(row.index, { text: "", hash: sha1(""), status: "done", errorCode: null });
+        continue;
+      }
+
+      const outcome = await deps.ocrPageDedicated(image, {
+        deadline,
+        timeoutMs: settings.ocrTimeoutMs,
+        languages: settings.ocrLanguages,
+      });
+      processed += 1;
+
+      if (!outcome?.ok) {
+        // Provider/engine trouble: keep the row pending, content stays honest,
+        // and the pass reports the leftover page instead of pretending.
+        unrecoveredPages += 1;
+        warn(
+          "OCR_PAGE",
+          `asset ${asset.id} page ${row.index} code=${outcome?.code ?? "OCR_FAILED"}`,
+        );
+        continue;
+      }
+
+      const text = String(outcome.text ?? "").trim();
+      const quality = classifyPageText(text, { minChars: settings.ocrMinChars });
+      if (!quality.usable || (outcome.confidence ?? 0) < settings.ocrMinConfidence) {
+        unrecoveredPages += 1;
+        await settle(row.index, {
+          status: "failed",
+          errorCode: "OCR_LOW_CONFIDENCE",
+        });
+        continue;
+      }
+
+      await settle(row.index, {
+        text,
+        hash: sha1(text),
+        status: "done",
+        errorCode: null,
+      });
+    }
+  } finally {
+    await renderer.close?.().catch?.(() => {});
+  }
+
+  console.log(
+    `[extract] stage=ocr_local asset=${asset.id} candidates=${pending.length} read=${processed} blank=${blankPages} unread=${unrecoveredPages} skipped=${skippedPages} ms=${Date.now() - started}`,
+  );
+
+  return { ocrPages: processed, blankPages, unrecoveredPages, skippedPages };
+}
+
 /** Entry point for one extraction pass on one already-claimed asset. */
 export async function runExtractionPass(
   assetId,
@@ -304,6 +597,19 @@ export async function runExtractionPass(
     // Same behaviour /complete always had: warn and continue — the extension
     // may be wrong while the file itself is a readable PDF/Office file.
     warn("SIGNATURE", `asset ${assetId} format=${format} content does not match its extension; trying anyway`);
+  }
+
+  // Dedicated, format-specific document extraction. It is local and
+  // deterministic, so documents never reach LlamaParse or a model document
+  // read; scans are recovered by the OCR engine chosen in DOC_OCR_ENGINE.
+  // DOC_EXTRACT_ENGINE=legacy restores the provider-first pipeline below.
+  const engine = (deps.docExtraction ?? docExtraction).engine;
+  if (engine === "dedicated" && (deps.docExtraction ?? docExtraction).formats.includes(format)) {
+    const outcome = await runDedicatedPass(asset, bytes, format, started + budgetMs, deps);
+    console.log(
+      `[extract] summary asset=${assetId} format=${format} source=dedicated pages=${outcome.pagesDone ?? 0}/${outcome.pagesTotal ?? 0} ocr=${outcome.ocrPages ?? 0} blank=${outcome.blankPages ?? 0} skipped=${outcome.skippedPages ?? 0} unread=${outcome.unrecoveredPages ?? 0} state=${outcome.state ?? "failed"} code=${outcome.errorCode ?? "-"} ms=${Date.now() - started}`,
+    );
+    return outcome;
   }
 
   // The extraction order depends on the format, not on the provider.

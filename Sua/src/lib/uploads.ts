@@ -20,7 +20,7 @@ import { notifyJobEvent } from "./notifications";
 
 // The upload allowlist, mirroring web/lib/uploads.ts and the server's
 // ALLOWED_FORMATS (backend/src/routes/uploads.js). Keep the three lists in sync.
-export const DOCUMENT_FORMATS = ["pdf", "pptx", "ppt", "txt", "docx", "md"] as const;
+export const DOCUMENT_FORMATS = ["pdf", "pptx", "ppt", "txt", "docx", "md", "csv"] as const;
 export const IMAGE_FORMATS = ["jpg", "jpeg", "png", "webp", "heic", "heif"] as const;
 export const AUDIO_FORMATS = ["m4a", "mp3", "wav", "ogg", "aac"] as const;
 
@@ -67,6 +67,7 @@ const MIME_BY_FORMAT: Record<string, string> = {
   pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   ppt: "application/vnd.ms-powerpoint",
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  csv: "text/csv; charset=utf-8",
   jpg: "image/jpeg",
   jpeg: "image/jpeg",
   png: "image/png",
