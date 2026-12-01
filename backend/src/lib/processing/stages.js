@@ -85,12 +85,23 @@ function depsOf(overrides = {}) {
 const UNREADABLE_MESSAGES = {
   UNREADABLE_PPT: "This .ppt file can't be parsed. Save it as .pptx and upload again.",
   UNREADABLE_FILE: "Couldn't read this file. Try a clearer photo or a text PDF.",
-  UNSUPPORTED_FORMAT: "This file type isn't supported yet. Upload a PDF, PPTX, DOCX or TXT file.",
+  UNSUPPORTED_FORMAT: "This file type isn't supported yet. Upload a PDF, PPTX, DOCX, TXT or CSV file.",
   STORAGE_ERROR: "Couldn't download this file. Please upload it again.",
   LLAMA_AUTH: "Document reading is temporarily unavailable. Tap Try again in a few minutes.",
   LLAMA_QUOTA: "Document reading is temporarily unavailable. Tap Try again in a few minutes.",
   EMPTY_DOCUMENT: "There isn't enough readable text in this file to study.",
   INVALID_EXTRACT_OUTPUT: "There isn't enough readable text in this file to study.",
+  // Dedicated document extraction (lib/documents/*).
+  EMPTY_FILE: "This file is empty.",
+  FILE_TOO_LARGE: "This file is larger than the 25 MB limit.",
+  ARCHIVE_TOO_LARGE: "This file expands to more content than Sua can process.",
+  CORRUPT_DOCUMENT: "This file is damaged or isn't the type its name says. Try saving it again.",
+  CORRUPT_PDF: "This PDF is damaged or password-protected. Try another copy.",
+  CORRUPT_DOCX: "This Word document is damaged or password-protected. Try saving it again.",
+  CORRUPT_PPTX: "This PowerPoint file is damaged. Try saving it again.",
+  CORRUPT_CSV: "This CSV file is malformed and couldn't be read.",
+  EXTRACT_FAILED: "Couldn't read this file. Try a text PDF or re-upload.",
+  EXTRACT_UNAVAILABLE: "Document reading is temporarily unavailable. Tap Try again in a few minutes.",
 };
 
 /** Permanent extraction codes: retrying the same bytes cannot help. */
@@ -103,6 +114,15 @@ const PERMANENT_EXTRACT_CODES = new Set([
   "EMPTY_DOCUMENT",
   "INVALID_EXTRACT_OUTPUT",
   "STORAGE_ERROR",
+  "EMPTY_FILE",
+  "FILE_TOO_LARGE",
+  "ARCHIVE_TOO_LARGE",
+  "CORRUPT_DOCUMENT",
+  "CORRUPT_PDF",
+  "CORRUPT_DOCX",
+  "CORRUPT_PPTX",
+  "CORRUPT_CSV",
+  "EXTRACT_FAILED",
 ]);
 
 /**
@@ -265,6 +285,11 @@ export async function sourceStage({ jobId }, overrides = {}) {
   const note = job.note;
   const courseContext = courseContextOf(note);
   const aiDeps = buildAiDeps(job, deps);
+  // The extractors have finished by now; this stage assembles, normalizes and
+  // condenses their output into the one source every material reads.
+  await deps
+    .markStage(jobId, { processingState: PROCESSING_STATES.extracting, stage: "normalizing" }, db)
+    .catch(() => {});
   const prepared = await deps.prepareMaterial({ note, kind: job.kind, courseContext, deps: aiDeps });
   const condensed = await deps.condenseMaterial(prepared.material, {
     courseContext,

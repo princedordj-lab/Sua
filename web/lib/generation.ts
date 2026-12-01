@@ -18,6 +18,7 @@ export const AI_ACTIVE_STATES: ReadonlySet<AiState> = new Set<AiState>([
   "queued",
   "reading",
   "reading_scans",
+  "normalizing",
   "digesting",
   "merging",
   "writing",
@@ -65,6 +66,8 @@ export function aiStageLabel(
       );
     case "reading_scans":
       return "Reading pages from the scan…" + progressSuffix;
+    case "normalizing":
+      return "Preparing your material…";
     case "digesting":
       return "Pulling out the important parts…" + progressSuffix;
     case "merging":

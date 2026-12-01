@@ -29,7 +29,7 @@
     "setup:neon-storage": "tsx scripts/create-neon-bucket.js",
     "prisma": "prisma",
     "postinstall": "prisma generate",
-    "build": "prisma generate && esbuild src/index.js --bundle --platform=node --format=esm --outfile=dist/index.js --external:@napi-rs/canvas --external:@prisma/client --external:express --external:cors --external:@clerk/express --external:pg --external:@vercel/functions --external:cloudinary --external:svix --external:dotenv --external:pdf-parse --external:pdfjs-dist --external:jszip --external:web-push",
+    "build": "prisma generate && esbuild src/index.js --bundle --platform=node --format=esm --outfile=dist/index.js --external:@napi-rs/canvas --external:@prisma/client --external:express --external:cors --external:@clerk/express --external:pg --external:@vercel/functions --external:cloudinary --external:svix --external:dotenv --external:pdf-parse --external:pdfjs-dist --external:jszip --external:web-push --external:unpdf --external:mammoth --external:fast-xml-parser --external:csv-parse --external:tesseract.js",
     "r2:login": "wrangler login",
     "r2:whoami": "wrangler whoami",
     "r2:bucket:create": "wrangler r2 bucket create sua-downloads",
@@ -38,12 +38,16 @@
     "r2:upload": "wrangler r2 object put",
     "test:extraction-deps": "tsx scripts/test-extraction-deps-regression.mjs",
     "test:rescue": "tsx scripts/test-pipeline-recovery.mjs",
-    "test:prepare-material": "tsx scripts/test-prepare-material.mjs"
+    "test:prepare-material": "tsx scripts/test-prepare-material.mjs",
+    "test:documents": "tsx scripts/test-document-extraction.mjs"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
   "dependencies": {
     "@clerk/backend": "^3.23.2",
     "@clerk/express": "^2.1.78",
@@ -53,14 +57,19 @@
     "@vercel/functions": "^2.1.0",
     "cloudinary": "^2.11.0",
     "cors": "^2.8.6",
+    "csv-parse": "^7.0.3",
     "dotenv": "^18.0.7",
     "express": "^5.3.0",
+    "fast-xml-parser": "^5.12.1",
     "jszip": "^3.10.2",
+    "mammoth": "^1.13.0",
     "pdf-parse": "^2.4.5",
     "pdfjs-dist": "5.4.296",
     "pg": "^8.23.1",
     "prisma": "^7.10.0",
     "svix": "^2.8.0",
+    "tesseract.js": "^7.0.0",
+    "unpdf": "^2.2.3",
     "web-push": "^3.6.7"
   },
   "devDependencies": {

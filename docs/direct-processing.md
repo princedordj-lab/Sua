@@ -42,43 +42,75 @@ background runner (`src/lib/processing/start.js`).
 `src/lib/extraction.js` owns all external I/O for documents: storage read,
 PDF parse, page render, provider parse, model reads. One pass has a hard time
 budget (`EXTRACT_BUDGET_MS`, default 200 s); whatever it finishes is stored on
-`SourceChunk` rows plus asset progress columns, so the next pass — same code,
-any caller — continues from `asset.nextPage` and never repeats work.
+`SourceChunk` rows plus asset progress columns.
 
-**PDFs are local-first.** `pdf-parse` reads the embedded text layer per page
-(page numbers preserved); a page is only sent to a model when its local text is
-empty/layout noise (`classifyPageText`), and a page that renders blank is proved
-blank locally (`isRenderedPageBlank`) instead of being OCR'd. Both the local
-text parse and the page render are deadline-bounded (`PDF_PARSE_TIMEOUT_MS`,
-default 60 s) — a pathological file yields its pass instead of stalling the
-function past the ceiling.
+**Documents are read locally by default** (`DOC_EXTRACT_ENGINE=dedicated`,
+`src/lib/documents/`). One dispatcher, one contract, one parser per format:
 
-**LlamaParse (`src/lib/llamaparse.js`, config in `config/ai-pipeline.js`)** is
-the primary parser for DOCX/PPTX and the scan-fallback for PDFs when
-`LLAMA_CLOUD_API_KEY` is set. Upload → v2 parse → one status check per extraction
-pass, never a blocking poll inside a request. A parked parse sets
-`extractState=pending` + `providerNextPollAt`, and the claim SQL respects that
-backoff. A PDF only reaches the provider when its local pass found no usable
-page (or a submitted parse is still parked). `LLAMAPARSE_FORMATS` decides which
-formats may use the provider at all; `LLAMAPARSE_ENABLED=0` disables it.
-Auth/quota failures are terminal; timeouts, exhausted retries, provider
-FAILED/CANCELLED, 413 and empty results fall through to the local pipeline.
+| Format | Parser | Persistence unit |
+|---|---|---|
+| PDF | `unpdf` (Mozilla PDF.js serverless build) | one row per page |
+| DOCX | `mammoth` → semantic HTML → Markdown | one row per structural chunk |
+| PPTX | JSZip + `fast-xml-parser` (shape, table, notes order) | one row per slide |
+| TXT / MD | native decode (BOM, UTF-16, CRLF) | one row per structural chunk |
+| CSV | `csv-parse` (quoted commas, embedded newlines) | one row per row block |
 
-**Native reads (`src/lib/native-read.js`)** — the model reads the file itself
-only where no local parser can recover content: a whole-file scan (first pass
-only, one model read), or a single picture. DOCX/PPTX keep their text local
-(Gemini cannot open OOXML) but the *pictures inside the file* are read in
-batches and merged into the slide/section they belong to — an image-only deck
-still produces text. `NATIVE_DOC_READ=0` disables the model path.
+`unpdf` keeps every page slot — including empty ones — so page numbers stay
+true to the file; `classifyPageText` decides which pages carry usable text, and
+`inspectPages` distinguishes "scan" (image coverage) from "genuinely blank" so
+OCR is never spent on an empty page. `mammoth` gives real headings, lists,
+tables and emphasis, which is why DOCX keeps the author's structure instead of
+one flattened blob. The PPTX parser follows `p:sldIdLst` → `presentation.xml.rels`
+(the order PowerPoint shows), reads `<a:t>` runs in shape order, emits tables as
+Markdown, and keeps speaker notes with their slide. CSV sniffs its delimiter
+(`,` `;` tab `|`) and caps rows/columns/cell length with a recorded notice.
+
+Structural chunking (`documents/chunk.js`) is fence- and table-aware: a heading
+starts a chunk, a Markdown table or fenced block is never split, an unbroken
+paste is split on word boundaries under a hard character cap, and no word is
+lost. Headings are stored on the `index = -1` bookkeeping row (`digest.headings`)
+exactly as the long-document path already expected.
+
+This pass is deliberately **not page-resumable**: every parser is local and
+costs no quota, so the whole file is produced in one invocation and its rows are
+rebuilt in one transaction. `Asset.extractProvider` records the engine that
+produced them (`dedicated:unpdf`, `dedicated:mammoth`, …), which is what makes a
+switch between engines reset the asset instead of mixing two extractors' rows.
+
+**Scanned PDF pages** are recovered by `DOC_OCR_ENGINE`:
+`tesseract` (default, `src/lib/documents/ocr.js`) rasterises only the pages with
+no usable text layer, proves blank pages locally (`isBlankImage`), then reads the
+rest through one cached Tesseract worker serialised by a queue;
+`gemini` keeps the previous page-batch model OCR as an explicit fallback;
+`off` leaves the page pending and reports the file as incomplete. Tesseract
+traineddata is cached under the OS temp dir (`DOC_OCR_LANG_PATH` points at a
+bundled copy for offline cold starts), so the first OCR in a cold container
+needs network.
+
+**Rollback:** `DOC_EXTRACT_ENGINE=legacy` restores the previous provider-first
+path with no code change (LlamaParse / native model reads / `pdf-parse` /
+regex Office readers, described below). `ppt` (legacy binary) fails honestly
+with `UNREADABLE_PPT` in both engines.
+
+**Legacy path (rollback only).** `pdf-parse` reads the embedded text layer per
+page; a page is only sent to a model when its local text is empty/layout noise
+(`classifyPageText`), and a page that renders blank is proved blank locally
+(`isRenderedPageBlank`) instead of being OCR'd. Both the local text parse and
+the page render are deadline-bounded (`PDF_PARSE_TIMEOUT_MS`, default 60 s).
+LlamaParse (`src/lib/llamaparse.js`) was the primary parser for DOCX/PPTX and
+the scan fallback for PDFs: upload → v2 parse → one status check per pass, never
+a blocking poll inside a request; a parked parse sets `extractState=pending` +
+`providerNextPollAt`, and the claim SQL respects that backoff. Native reads
+(`src/lib/native-read.js`) let the model read a whole-file scan, a single
+picture, or the pictures embedded in a DOCX/PPTX (`NATIVE_DOC_READ=0` disables).
 
 **Audio** (`m4a/mp3/wav/ogg/aac`) and **images** (`jpg/png/webp/heic`) are not
-extracted at upload time. Their content is read inside the generation job
-(`lib/note-pipeline.js`): audio is transcribed with Gemini — files above the
-inline cap (~8 MB real bytes) go through the Files API once and are deleted
-right after the read, so long recordings no longer die as 400s — and every
-transcription/OCR result is persisted on the asset via `saveAssetText`
-(`processing/stages.js`, first-write-wins) so a retried run never pays for the
-same call twice. `ppt` (legacy binary) fails honestly with `UNREADABLE_PPT`.
+extracted at upload time in either engine. Their content is read inside the
+generation job (`lib/note-pipeline.js`): audio is transcribed with Gemini —
+files above the inline cap (~8 MB real bytes) go through the Files API once and
+are deleted right after the read — and every transcription/OCR result is
+persisted on the asset via `saveAssetText` (`processing/stages.js`,
+first-write-wins) so a retried run never pays for the same call twice.
 
 ---
 
@@ -216,10 +248,11 @@ Guarantees clean, safe extraction output before AI consumption:
 
 ```bash
 # in backend/
-npm run test:pdf             # local-first PDFs, OCR fallback, quota, parked parses, resume
+npm run test:documents       # dedicated engine: validation, every format, chunking, pass persistence + OCR switch
+npm run test:pdf             # legacy local-first PDFs, OCR fallback, quota, parked parses, resume
 npm run test:llamaparse      # provider REST shapes + error taxonomy
-npm run test:extraction      # per-format parsers
-npm run test:extraction-deps # dependency-injection + pipeline regression suite
+npm run test:extraction      # legacy per-format parsers
+npm run test:extraction-deps # dependency-injection + pipeline regression suite (legacy engine)
 npm run test:rescue          # parked/partial yields, resumes, sweep predicate matrix
 npm run test:processing      # stage orchestration + failure taxonomy
 npm run test:single-pass     # typed context, study-set condense
@@ -234,3 +267,9 @@ npm run test:dedupe          # job dedupe + heartbeat liveliness
 npm run test:uploads         # upload intake + verification
 npm run build                # esbuild single-bundle check
 ```
+
+`test:documents` generates its own PDF/DOCX/PPTX fixtures, so it runs the real
+`unpdf`, `mammoth`, JSZip and `csv-parse` parsers offline. It does not call
+Tesseract (traineddata would have to be downloaded): the OCR branch is exercised
+through injected fakes, and real page rendering/OCR coverage stays with
+`test:pdf`.

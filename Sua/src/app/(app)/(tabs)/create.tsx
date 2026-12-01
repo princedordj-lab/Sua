@@ -248,6 +248,7 @@ const DOCUMENT_TYPES = [
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   "text/plain",
   "text/markdown",
+  "text/csv",
   "audio/x-m4a",
   "audio/mp4",
   "audio/mpeg",

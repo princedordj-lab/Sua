@@ -28,6 +28,7 @@ export const assetsRouter = Router();
 function mimeForFormat(format, kind) {
   const mimeByFormat = {
     pdf: "application/pdf", txt: "text/plain; charset=utf-8", md: "text/markdown; charset=utf-8",
+    csv: "text/csv; charset=utf-8",
     pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     ppt: "application/vnd.ms-powerpoint",
     docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -42,7 +43,7 @@ function mimeForFormat(format, kind) {
 const TASKS = new Set(["lecture_note", "course_reference"]);
 
 const ALLOWED_FORMATS = {
-  document: ["pdf", "pptx", "ppt", "txt", "docx", "md"],
+  document: ["pdf", "pptx", "ppt", "txt", "docx", "md", "csv"],
   image: ["jpg", "jpeg", "png", "webp", "heic", "heif"],
   audio: ["m4a", "mp3", "wav", "ogg", "aac"],
 };

@@ -24,6 +24,7 @@ const STAGES: { key: AiState; label: string }[] = [
   { key: "queued", label: "Queued" },
   { key: "reading", label: "Reading your material" },
   { key: "reading_scans", label: "Reading scans" },
+  { key: "normalizing", label: "Preparing your material" },
   { key: "digesting", label: "Pulling out the important parts" },
   { key: "merging", label: "Combining the important parts" },
   { key: "writing", label: "Writing your notes" },
