@@ -59,6 +59,12 @@ export function useApi() {
         sync: (changes: Parameters<typeof notesApi.sync>[1]) =>
           withToken((token) => notesApi.sync(token, changes)),
         study: (noteId: string) => withToken((token) => notesApi.study(token, noteId)),
+        // The reviewed source. `statsOnly` is for a poll that only wants the
+        // state, so it never downloads the document it is waiting on.
+        source: (noteId: string, options?: { statsOnly?: boolean }) =>
+          withToken((token) => notesApi.source(token, noteId, options)),
+        putSource: (noteId: string, input: Parameters<typeof notesApi.putSource>[2]) =>
+          withToken((token) => notesApi.putSource(token, noteId, input)),
       },
       uploads: {
         sign: (input: Parameters<typeof uploadsApi.sign>[1]) =>
@@ -69,8 +75,11 @@ export function useApi() {
         remove: (id: string) => withToken((token) => uploadsApi.remove(token, id)),
       },
       jobs: {
-        enqueue: (noteId: string, kind: Parameters<typeof jobsApi.enqueue>[2]) =>
-          withToken((token) => jobsApi.enqueue(token, noteId, kind)),
+        enqueue: (
+          noteId: string,
+          kind: Parameters<typeof jobsApi.enqueue>[2],
+          options?: Parameters<typeof jobsApi.enqueue>[3],
+        ) => withToken((token) => jobsApi.enqueue(token, noteId, kind, options)),
         get: (id: string) => withToken((token) => jobsApi.get(token, id)),
         forNote: (noteId: string) => withToken((token) => jobsApi.forNote(token, noteId)),
         feedback: (input: Parameters<typeof jobsApi.feedback>[1]) =>

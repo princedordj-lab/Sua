@@ -140,7 +140,10 @@ jobsRouter.post("/", async (req, res) => {
   if (!KINDS.has(kind)) {
     return res.status(400).json({ error: `kind must be one of: ${[...KINDS].join(", ")}` });
   }
-  const regenerate = req.body?.regenerate === true;
+  const fromSource = req.body?.fromSource === true;
+  // Correcting the source invalidates every material that was written from the
+  // old one, so a source-fresh request is always a regeneration.
+  const regenerate = req.body?.regenerate === true || fromSource;
 
   const outcome = await withUser(identity.clerkId, async (tx) => {
     const user = await requireUser(tx, identity);
@@ -230,8 +233,11 @@ jobsRouter.post("/", async (req, res) => {
   // A regenerate goes through the material reset first (retryProcessing keeps
   // the notes material done), never through startProcessing, which refuses to
   // replay a completed row.
-  const started = outcome.regenerate
-    ? await retryProcessing(outcome.job, { materials: outcome.materials }).catch((error) => {
+  const started = outcome.regenerate || (fromSource && !outcome.existing)
+    ? await retryProcessing(outcome.job, {
+        ...(outcome.materials ? { materials: outcome.materials } : {}),
+        fromSource,
+      }).catch((error) => {
         console.warn(`regenerate failed for job ${outcome.job.id}: ${error?.message ?? error}`);
         return null;
       })

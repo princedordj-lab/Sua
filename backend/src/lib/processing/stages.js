@@ -705,7 +705,13 @@ async function runNotesMaterial(job, deps) {
   const courseContext = courseContextOf(note);
   const aiDeps = buildAiDeps(job, deps);
 
-  const chunks = await deps.loadChunkedSource(job.user.clerkId, note);
+  // An approved source is the whole source, so the chunk rows must not compete
+  // with it (they are the pre-review extraction) and the long-doc sectioned
+  // writer must not run — a source the student reviewed as one note generates
+  // as one note. `prepareMaterial` then assembles from `note.sourceText` and its
+  // own size rules decide single-write vs digests.
+  const approved = Boolean(String(note.sourceText ?? "").trim());
+  const chunks = approved ? null : await deps.loadChunkedSource(job.user.clerkId, note);
   // A document whose whole stored text fits one generation call skips map/reduce
   // entirely — digesting it first would charge the student for a step the writer
   // does not need. Photos have no chunk rows, so a mixed note is assembled here

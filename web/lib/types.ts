@@ -109,6 +109,11 @@ export type ServerNote = {
   // original note is partIndex 0 (the overview).
   groupId?: string | null;
   partIndex?: number | null;
+  // Additive flags only: the source text itself is fetched on demand from
+  // /notes/:id/source, so a course pull never carries it.
+  hasSource?: boolean;
+  sourceEditedAt?: string | null;
+  sourceProvider?: NoteSourceProvider | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -121,7 +126,45 @@ export type NoteSyncChange = {
   body?: string;
   sourceType?: SourceType;
   noteKind?: NoteKind;
+  // Present only when the reviewed source is being approved. Omitted on every
+  // other edit so a plain title change never re-sends the whole document.
+  sourceText?: string;
+  sourceProvider?: NoteSourceProvider;
   updatedAt?: string;
+};
+
+/** How an approved source was produced. Diagnostic; never behaviour. */
+export type NoteSourceProvider =
+  | "client_pdf"
+  | "client_docx"
+  | "client_text"
+  | "reviewed_server";
+
+/**
+ * The create-note review step. `text` is exactly what the next generation will
+ * read; `approved` says whether it is the stored source or still the
+ * pre-review extraction.
+ */
+export type NoteSource = {
+  noteId: string;
+  text: string;
+  approved: boolean;
+  provider: NoteSourceProvider | null;
+  editedAt: string | null;
+  pages: number;
+  /**
+   * `approved` — generation reads the stored source.
+   * `ready` — the extraction finished; the student can approve it.
+   * `pending` — still being read (page-wise pass or a parked provider parse).
+   * `failed` — the file could not be read; the student must re-upload.
+   * `none` — nothing to read yet.
+   */
+  state: "approved" | "ready" | "pending" | "failed" | "none";
+  truncated: boolean;
+  pagesDone: number;
+  pagesTotal: number;
+  minChars: number;
+  maxChars: number;
 };
 
 export type SyncResultStatus = "accepted" | "rejected" | "conflict" | "deleted";

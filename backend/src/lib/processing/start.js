@@ -14,6 +14,7 @@ import { withUser } from "../db.js";
 import { aiConfigured } from "../ai.js";
 import { hasSettledKind } from "../job-dedupe.js";
 import {
+  MATERIALS,
   MATERIAL_STATES,
   PROCESSING_STATES,
   markTrigger,
@@ -263,16 +264,34 @@ export function regenerateMaterials(kind) {
  * cards intact when a later stage dies. The regenerate path passes
  * `materials` instead: an explicit list is reset even when it was done.
  */
+/**
+ * The columns a source edit invalidates on the job row, kept pure so the reset
+ * rule is testable without a database.
+ *
+ * `sourceStage` short-circuits on a stored `sourceText`, and map/reduce
+ * checkpoints are keyed on the text that produced them — leaving either behind
+ * makes a corrected source silently generate the old material.
+ */
+export function sourceResetPatch({ fromSource = false } = {}) {
+  return fromSource ? { sourceText: null, sourceMeta: null, checkpoint: null } : {};
+}
+
 export async function retryProcessing(
   jobOrId,
-  { material = null, materials = null } = {},
+  { material = null, materials = null, fromSource = false } = {},
   db = prisma,
 ) {
   const job =
     typeof jobOrId === "string" ? await db.job.findUnique({ where: { id: jobOrId } }) : jobOrId;
   if (!job) return null;
 
-  const next = resetMaterials(job, { only: material, materials });
+  // A changed source invalidates everything derived from the old one: every
+  // material was written from text the student has since corrected, and the
+  // stored digests/sections are keyed on that old text. Resetting only the
+  // requested material would leave the note body untouched, which is exactly
+  // the "I fixed the source and nothing changed" bug.
+  const resetTargets = fromSource ? MATERIALS : materials;
+  const next = resetMaterials(job, { only: material, materials: resetTargets });
   const kept = Object.entries(next)
     .filter(([, value]) => value.state === MATERIAL_STATES.done)
     .map(([name]) => name);
@@ -298,6 +317,10 @@ export async function retryProcessing(
       errorStage: null,
       finishedAt: null,
       materials: next,
+      // `sourceStage` short-circuits on a stored `sourceText`, and the map/reduce
+      // checkpoints are keyed on the source that produced them. Both have to go
+      // for the new source to be read at all.
+      ...sourceResetPatch({ fromSource }),
     },
   });
   await db.note.updateMany({ where: { id: job.noteId }, data: { aiState: "queued" } }).catch(() => {});

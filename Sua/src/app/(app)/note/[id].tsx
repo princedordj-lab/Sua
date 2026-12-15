@@ -20,6 +20,7 @@ import {
   BookOpen,
   BotMessageSquare,
   Brain,
+  FileText,
   Flag,
   Mic,
   MoreHorizontal,
@@ -980,6 +981,29 @@ export default function NoteView() {
             Edit note
           </Text>
         </Pressable>
+        {/* Correcting the text Sua read is a different job from editing the
+            note it wrote, and it is the only fix for a mangled scan or a table
+            read as two columns. Hidden for a typed note, which has no file to
+            read. */}
+        {note && note.sourceType !== "typed" ? (
+          <Pressable
+            onPress={() => {
+              setMenuOpen(false);
+              router.push({ pathname: "/(app)/source/[id]", params: { id: note.id } });
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Edit the source text Sua read"
+            className="min-h-12 flex-row items-center gap-3 rounded-input bg-surface px-4 active:opacity-80"
+          >
+            <FileText size={18} color={colors.brand.DEFAULT} />
+            <View className="flex-1">
+              <Text className="text-body font-sans-bold text-ink">Edit source text</Text>
+              <Text className="text-caption text-ink-soft">
+                Fix what Sua read from your file, then rebuild from it.
+              </Text>
+            </View>
+          </Pressable>
+        ) : null}
         <Pressable
           onPress={() => {
             setMenuOpen(false);

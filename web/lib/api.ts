@@ -7,6 +7,8 @@ import type {
   GenerationKind,
   HomeSummary,
   NoteSyncChange,
+  NoteSource,
+  NoteSourceProvider,
   NotificationSettings,
   PushStatus,
   ServerAsset,
@@ -209,6 +211,26 @@ export const notesApi = {
     }),
   study: (token: string, noteId: string) =>
     apiRequest<ServerStudy>(token, `/notes/${noteId}/study`),
+  // The reviewed source. `assets=0` asks only for the state, which is what the
+  // upload panel polls while extraction runs; the text is fetched once, after
+  // the file is ready, so a poll never re-downloads a whole document.
+  source: (token: string, noteId: string, options?: { statsOnly?: boolean }) =>
+    apiRequest<NoteSource>(
+      token,
+      `/notes/${noteId}/source${options?.statsOnly ? "?assets=0" : ""}`,
+    ),
+  // Approve (or re-approve) the source. Returns the stored, trimmed text — the
+  // caller replaces its editor with the answer rather than trusting its own
+  // optimistic copy.
+  putSource: (
+    token: string,
+    noteId: string,
+    input: { text: string; provider: NoteSourceProvider },
+  ) =>
+    apiRequest<NoteSource>(token, `/notes/${noteId}/source`, {
+      method: "PUT",
+      body: input,
+    }),
 };
 
 export const uploadsApi = {
@@ -241,8 +263,29 @@ export const uploadsApi = {
 };
 
 export const jobsApi = {
-  enqueue: (token: string, noteId: string, kind: GenerationKind) =>
-    apiRequest<ServerJob>(token, "/jobs", { method: "POST", body: { noteId, kind } }),
+  /**
+   * Start generation for a note.
+   *
+   * `fromSource` says the note's approved source just changed, so every material
+   * written from the old text must be redone — the server resets them and drops
+   * the stored run source and its checkpoints. `regenerate` alone asks for the
+   * same kind again without claiming the source moved.
+   */
+  enqueue: (
+    token: string,
+    noteId: string,
+    kind: GenerationKind,
+    options?: { regenerate?: boolean; fromSource?: boolean },
+  ) =>
+    apiRequest<ServerJob>(token, "/jobs", {
+      method: "POST",
+      body: {
+        noteId,
+        kind,
+        ...(options?.regenerate ? { regenerate: true } : {}),
+        ...(options?.fromSource ? { fromSource: true } : {}),
+      },
+    }),
   get: (token: string, id: string) => apiRequest<ServerJob>(token, `/jobs/${id}`),
   forNote: (token: string, noteId: string) =>
     apiRequest<ServerJob | null>(token, `/jobs/note/${noteId}`),

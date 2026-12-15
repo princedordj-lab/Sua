@@ -55,12 +55,20 @@ import { useResource } from "@/lib/use-resource";
 import { usePrefs } from "@/lib/prefs";
 import { stripMarkdown } from "@/lib/markdown";
 import {
+  APPROVED_SOURCE_MAX_CHARS,
+  MIN_SOURCE_CHARS,
+  canReviewLocally,
+  extractDocument,
+  sourceIsReady,
+  sourceShortfall,
+} from "@/lib/extraction";
+import {
   ACCEPT_ALL,
   formatBytes,
   uploadFile,
   validateFile,
 } from "@/lib/uploads";
-import type { ServerNote } from "@/lib/types";
+import type { NoteSourceProvider, ServerNote } from "@/lib/types";
 
 type Mode = "type" | "upload" | "record";
 
@@ -579,6 +587,40 @@ function TypedEditor({
 
 /* ----------------------------------------------------------------- upload */
 
+/**
+ * The create-note review state.
+ *
+ * Two ingestion paths reach it and they differ only in where the text came from:
+ *
+ *  - `browser`: pdf.js / mammoth / the decoder read the file on this device, so
+ *    nothing was uploaded and no note exists yet. The note is created at approve
+ *    time, with the approved text in the same upsert.
+ *  - `server`: the file was too big, was a scan, or is a format no browser can
+ *    read, so it went through the normal uploader (`task: "none"`, which
+ *    extracts for reading and generates nothing). The note already exists;
+ *    approving stores the text on it.
+ *
+ * Either way the student sees exactly what generation will read before a single
+ * model call is spent, and edits to it are what gets generated.
+ */
+type ReviewState = {
+  noteId: string | null;
+  text: string;
+  provider: NoteSourceProvider;
+  warnings: string[];
+  pages: number;
+  origin: "browser" | "server";
+  maxChars: number;
+};
+
+function reviewProviderFor(format: string): NoteSourceProvider {
+  if (format === "pdf") return "client_pdf";
+  if (format === "docx") return "client_docx";
+  return "client_text";
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 function UploadPanel({
   courseId,
   api,
@@ -591,17 +633,38 @@ function UploadPanel({
   onCourseUsed: () => void;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const aliveRef = useRef(true);
   const [file, setFile] = useState<File | null>(null);
   const [reference, setReference] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [stage, setStage] = useState<"idle" | "working" | "review" | "starting">("idle");
   const [percent, setPercent] = useState(0);
   const [phase, setPhase] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [review, setReview] = useState<ReviewState | null>(null);
+
+  const busy = stage === "working" || stage === "starting";
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  function reset() {
+    setFile(null);
+    setReview(null);
+    setPercent(0);
+    setPhase("");
+    setNotice(null);
+    setStage("idle");
+  }
 
   function choose(next: File | null) {
     setError(null);
-    setFile(null);
+    reset();
     if (!next) return;
     try {
       validateFile(next);
@@ -611,17 +674,81 @@ function UploadPanel({
     }
   }
 
+  /**
+   * Wait for the server to finish reading an uploaded file.
+   *
+   * Extraction is page-wise and resumable, so a 200-page scan legitimately takes
+   * a while; the poll backs off instead of hammering the API, and it is bounded
+   * so a stuck row ends in a sentence rather than a spinner forever. A parked
+   * provider parse reports `pending` too, which is why the wait is generous.
+   */
+  async function waitForSourceText(noteId: string): Promise<string> {
+    let delay = 1200;
+    for (let attempt = 0; attempt < 90; attempt += 1) {
+      if (!aliveRef.current) throw new Error("cancelled");
+      const source = await api.notes.source(noteId);
+      if (source.state === "ready" || source.state === "approved") return source.text;
+      if (source.state === "failed") {
+        throw new Error(
+          "Sua could not read this file. Try a clearer copy, or a different format.",
+        );
+      }
+      await sleep(delay);
+      delay = Math.min(4000, Math.round(delay * 1.25));
+    }
+    throw new Error(
+      "This file is taking longer than usual. It is still being read — open the note in a minute to finish it.",
+    );
+  }
+
   async function start() {
     if (!file || busy) return;
-    setBusy(true);
     setError(null);
+    setNotice(null);
     setPercent(0);
-    setPhase("Getting a secure upload link…");
+    const { format, kind } = validateFile(file);
+    const title = file.name.replace(/\.[^.]+$/, "").slice(0, 120) || "Uploaded material";
+    const noteKind = reference ? "reference" : "note";
+    const generationKind = reference
+      ? "course_reference"
+      : kind === "audio"
+        ? "study_set"
+        : "lecture_note";
+
+    setStage("working");
+
+    // 1. A document this browser can read: no upload, no note, no waiting.
+    if (kind === "document" && canReviewLocally(file)) {
+      setPhase(
+        format === "pdf" ? "Reading your PDF on this device…" : "Reading your file on this device…",
+      );
+      const result = await extractDocument(file, format);
+      if (!aliveRef.current) return;
+      if (result.status === "ok") {
+        setPhase("");
+        setReview({
+          noteId: null,
+          text: result.extraction.text,
+          provider: reviewProviderFor(format),
+          warnings: result.extraction.warnings,
+          pages: result.extraction.pageCount,
+          origin: "browser",
+          maxChars: APPROVED_SOURCE_MAX_CHARS,
+        });
+        setStage("review");
+        return;
+      }
+      // Not readable here (a scan, a password, an encoding). Never a dead end:
+      // the same file goes through the uploader, which has OCR.
+      setNotice(result.message);
+    }
+
     try {
-      const { format, kind } = validateFile(file);
+      // 2. Upload. A document uploads with `task: "none"`: it is read for
+      //    review, and generation waits for the student's approval. Audio and
+      //    photos have no text to review, so they go straight to generation.
       const noteId = crypto.randomUUID();
-      const title = file.name.replace(/\.[^.]+$/, "").slice(0, 120) || "Uploaded material";
-      const noteKind = reference ? "reference" : "note";
+      setPhase("Getting a secure upload link…");
       await api.notes.sync([
         {
           operation: "upsert",
@@ -640,100 +767,245 @@ function UploadPanel({
         format,
         kind,
         noteId,
-        task: reference ? "course_reference" : "lecture_note",
+        task: kind === "document" ? "none" : reference ? "course_reference" : "lecture_note",
         fileName: file.name,
         onProgress: setPercent,
       });
-      setPhase("Starting Sua…");
-      await api.jobs.enqueue(
+
+      if (kind !== "document") {
+        setPhase("Starting Sua…");
+        await api.jobs.enqueue(noteId, generationKind);
+        router.push(`/app/jobs/${noteId}`);
+        return;
+      }
+
+      setPercent(0);
+      setPhase("Reading your file on Sua's servers…");
+      const text = await waitForSourceText(noteId);
+      if (!aliveRef.current) return;
+      setPhase("");
+      setReview({
         noteId,
-        kind === "audio"
-          ? "study_set"
-          : reference
-            ? "course_reference"
-            : "lecture_note",
-      );
-      router.push(`/app/jobs/${noteId}`);
+        text,
+        provider: "reviewed_server",
+        warnings: [],
+        pages: 0,
+        origin: "server",
+        maxChars: APPROVED_SOURCE_MAX_CHARS,
+      });
+      setStage("review");
     } catch (cause) {
+      if (!aliveRef.current) return;
       setError(cause instanceof Error ? cause.message : "Could not upload that file.");
-      setBusy(false);
+      setStage("idle");
       setPercent(0);
       setPhase("");
     }
   }
 
+  async function approve() {
+    if (!review || stage === "starting") return;
+    const text = review.text.trim();
+    if (!sourceIsReady(text)) {
+      setError(
+        `Sua needs at least ${MIN_SOURCE_CHARS} characters to write a note. Add ${
+          MIN_SOURCE_CHARS - text.length
+        } more.`,
+      );
+      return;
+    }
+    if (text.length > review.maxChars) {
+      setError(
+        `That source is ${text.length.toLocaleString()} characters. The limit is ${review.maxChars.toLocaleString()} — upload the file instead.`,
+      );
+      return;
+    }
+    setStage("starting");
+    setError(null);
+    const { format, kind } = file ? validateFile(file) : { format: "txt", kind: "document" as const };
+    const title = file
+      ? file.name.replace(/\.[^.]+$/, "").slice(0, 120) || "Uploaded material"
+      : "Study note";
+    const noteKind = reference ? "reference" : "note";
+    const generationKind = reference ? "course_reference" : "lecture_note";
+
+    try {
+      let noteId = review.noteId;
+      if (noteId) {
+        await api.notes.putSource(noteId, { text, provider: review.provider });
+      } else {
+        noteId = crypto.randomUUID();
+        await api.notes.sync([
+          {
+            operation: "upsert",
+            id: noteId,
+            courseId,
+            title,
+            body: "",
+            sourceType: kind === "audio" ? "audio" : "file",
+            noteKind,
+            sourceText: text,
+            sourceProvider: reviewProviderFor(format),
+            updatedAt: new Date().toISOString(),
+          },
+        ]);
+        onCourseUsed();
+      }
+      // `fromSource` is the whole point: whatever was generated from the old
+      // text is stale, so every material is redone from the approved source.
+      await api.jobs.enqueue(noteId, generationKind, { fromSource: true });
+      router.push(`/app/jobs/${noteId}`);
+    } catch (cause) {
+      if (!aliveRef.current) return;
+      setError(cause instanceof Error ? cause.message : "Could not start generation.");
+      setStage("review");
+    }
+  }
+
+  const shortfall = review ? sourceShortfall(review.text) : 0;
+
   return (
     <div className="upload-panel">
-      <Card
-        className={`dropzone ${dragging ? "is-dragging" : ""} ${file ? "has-file" : ""}`}
-        as="section"
-      >
-        <input
-          ref={inputRef}
-          type="file"
-          accept={ACCEPT_ALL}
-          className="visually-hidden"
-          onChange={(event) => choose(event.target.files?.[0] ?? null)}
-          id="upload-input"
-        />
-        {file ? (
-          <div className="dropzone-file">
-            <span className="dropzone-file-icon">
-              {file.type.startsWith("audio/") ? <FileAudio size={26} /> : <FileText size={26} />}
-            </span>
+      {review ? (
+        <Card className="source-review" as="section">
+          <div className="source-review-head">
             <div>
-              <strong>{file.name}</strong>
-              <p>{formatBytes(file.size)} · ready to upload</p>
+              <h2>Check the text before Sua writes your note</h2>
+              <p>
+                This is exactly what Sua will read. Fix anything the file got wrong — a missing
+                line, a scrambled formula — and the note will be built from what you leave here.
+              </p>
             </div>
-            <button
-              type="button"
-              className="icon-btn"
-              aria-label="Remove file"
-              onClick={() => {
-                setFile(null);
-                setPercent(0);
-                setPhase("");
+            <Chip tone={review.origin === "browser" ? "success" : "info"}>
+              {review.origin === "browser" ? "Read on this device" : "Read by Sua"}
+            </Chip>
+          </div>
+
+          <div className="source-review-meta">
+            <span>
+              {review.pages > 1 ? `${review.pages} pages · ` : ""}
+              {review.text.trim().length.toLocaleString()} characters
+            </span>
+            <span>
+              {shortfall > 0
+                ? `${shortfall} more needed`
+                : `${Math.max(0, review.maxChars - review.text.length).toLocaleString()} left`}
+            </span>
+          </div>
+
+          {review.warnings.length ? (
+            <ul className="source-review-warnings">
+              {review.warnings.map((warning) => (
+                <li key={warning}>{warning}</li>
+              ))}
+            </ul>
+          ) : null}
+
+          {/*
+            A plain textarea, deliberately. The note BODY editor is a rich-text
+            surface because it is read as a document; this field is the source
+            text itself, and its page markers (`## p. 12`), tables and spacing
+            have to survive byte for byte or the pipeline reads a different
+            document than the student approved.
+          */}
+          <textarea
+            className="source-review-text"
+            value={review.text}
+            onChange={(event) => setReview({ ...review, text: event.target.value })}
+            aria-label="Source text"
+            spellCheck={false}
+          />
+
+          <div className="source-review-actions">
+            <Button variant="ghost" onClick={reset} disabled={stage === "starting"}>
+              Choose another file
+            </Button>
+            <Button
+              busy={stage === "starting"}
+              disabled={shortfall > 0}
+              onClick={() => void approve()}
+            >
+              <Sparkles size={16} />
+              {reference ? "Build reference sheet" : "Generate study set"}
+            </Button>
+          </div>
+          <p className="create-footnote">
+            Sua only reads what is in this box. Your file itself is not used again.
+          </p>
+        </Card>
+      ) : (
+        <Card
+          className={`dropzone ${dragging ? "is-dragging" : ""} ${file ? "has-file" : ""}`}
+          as="section"
+        >
+          <input
+            ref={inputRef}
+            type="file"
+            accept={ACCEPT_ALL}
+            className="visually-hidden"
+            onChange={(event) => choose(event.target.files?.[0] ?? null)}
+            id="upload-input"
+          />
+          {file ? (
+            <div className="dropzone-file">
+              <span className="dropzone-file-icon">
+                {file.type.startsWith("audio/") ? <FileAudio size={26} /> : <FileText size={26} />}
+              </span>
+              <div>
+                <strong>{file.name}</strong>
+                <p>
+                  {formatBytes(file.size)} ·{" "}
+                  {canReviewLocally(file) ? "Sua reads this here for you to check" : "ready to upload"}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Remove file"
+                disabled={busy}
+                onClick={reset}
+              >
+                <X size={17} />
+              </button>
+            </div>
+          ) : (
+            <div
+              className="dropzone-empty"
+              onDragOver={(event) => {
+                event.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(event) => {
+                event.preventDefault();
+                setDragging(false);
+                choose(event.dataTransfer.files?.[0] ?? null);
               }}
             >
-              <X size={17} />
-            </button>
-          </div>
-        ) : (
-          <div
-            className="dropzone-empty"
-            onDragOver={(event) => {
-              event.preventDefault();
-              setDragging(true);
-            }}
-            onDragLeave={() => setDragging(false)}
-            onDrop={(event) => {
-              event.preventDefault();
-              setDragging(false);
-              choose(event.dataTransfer.files?.[0] ?? null);
-            }}
-          >
-            <span className="dropzone-icon">
-              <CloudUpload size={28} />
-            </span>
-            <h2>Drop a PDF, slide deck or photo here</h2>
-            <p>PDF, PPTX, DOCX, CSV, TXT, JPG, PNG, WebP or audio - up to 25 MB.</p>
-            <Button variant="secondary" onClick={() => inputRef.current?.click()} type="button">
-              Choose a file
-            </Button>
-            <button
-              type="button"
-              className="text-link-sm dropzone-browse"
-              onClick={() => inputRef.current?.click()}
-            >
-              or browse your device
-            </button>
-          </div>
-        )}
-      </Card>
+              <span className="dropzone-icon">
+                <CloudUpload size={28} />
+              </span>
+              <h2>Drop a PDF, slide deck or photo here</h2>
+              <p>PDF, PPTX, DOCX, CSV, TXT, JPG, PNG, WebP or audio - up to 25 MB.</p>
+              <Button variant="secondary" onClick={() => inputRef.current?.click()} type="button">
+                Choose a file
+              </Button>
+              <button
+                type="button"
+                className="text-link-sm dropzone-browse"
+                onClick={() => inputRef.current?.click()}
+              >
+                or browse your device
+              </button>
+            </div>
+          )}
+        </Card>
+      )}
 
+      {notice && !review ? <Alert title="Sua will read this one">{notice}</Alert> : null}
       {error ? <Alert title="Could not use that file">{error}</Alert> : null}
 
-      {busy ? (
+      {busy && !review ? (
         <Card className="upload-progress">
           <div className="upload-progress-head">
             <span>{phase}</span>
@@ -744,20 +1016,22 @@ function UploadPanel({
         </Card>
       ) : null}
 
-      <Card className="upload-options">
-        <Toggle
-          label="Use as a course reference sheet"
-          description="For formula sheets and slide dumps you want to read, not drill. References skip cards and quizzes."
-          checked={reference}
-          onChange={setReference}
-        />
-        <div className="upload-actions">
-          <Button busy={busy} disabled={!file} onClick={() => void start()} icon={<CloudUpload size={17} />}>
-            Upload and summarise
-          </Button>
-          <span>Uploads are private to your account.</span>
-        </div>
-      </Card>
+      {review ? null : (
+        <Card className="upload-options">
+          <Toggle
+            label="Use as a course reference sheet"
+            description="For formula sheets and slide dumps you want to read, not drill. References skip cards and quizzes."
+            checked={reference}
+            onChange={setReference}
+          />
+          <div className="upload-actions">
+            <Button busy={busy} disabled={!file} onClick={() => void start()} icon={<CloudUpload size={17} />}>
+              {file && canReviewLocally(file) ? "Read and check the text" : "Upload and summarise"}
+            </Button>
+            <span>Uploads are private to your account.</span>
+          </div>
+        </Card>
+      )}
     </div>
   );
 }

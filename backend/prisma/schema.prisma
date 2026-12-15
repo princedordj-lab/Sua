@@ -106,6 +106,17 @@ model Note {
   transcript String?
   summary    String?
   aiState    String   @default("none")
+  // Student-approved source text. When set, generation reads this instead of
+  // re-assembling chunk rows: a document extracted in the browser has no asset
+  // at all, and a reviewed upload must produce exactly the text the student
+  // approved rather than silently drifting back to the raw extraction.
+  // NOT the same thing as `Job.sourceText`, which is the condensed, AI-ready
+  // material the study set reads for one run.
+  sourceText     String?   @db.Text
+  sourceEditedAt DateTime?
+  // How the approved source was produced (client_pdf | client_docx |
+  // client_text | reviewed_server). Diagnostic only, like Asset.extractProvider.
+  sourceProvider String?
   // note = study note; reference = AI course reference sheet
   noteKind   String   @default("note")
   createdAt  DateTime @default(now())

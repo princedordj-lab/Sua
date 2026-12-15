@@ -169,8 +169,43 @@ export type ServerNote = {
   groupId?: string | null;
   partIndex?: number | null;
   sourceAssetId?: string | null;
+  // Additive flags only: the source text itself is fetched on demand from
+  // /notes/:id/source, so a course pull never carries a whole document.
+  hasSource?: boolean;
+  sourceEditedAt?: string | null;
+  sourceProvider?: NoteSourceProvider | null;
   createdAt: string;
   updatedAt: string;
+};
+
+/** How an approved source was produced. Diagnostic; never behaviour. */
+export type NoteSourceProvider =
+  | "client_pdf"
+  | "client_docx"
+  | "client_text"
+  | "reviewed_server";
+
+/**
+ * GET /notes/:id/source — the text the next generation will read.
+ *
+ * `state` is the honest answer to "is there anything to review yet":
+ * `approved` means generation reads the stored source, `ready` means the
+ * extraction finished and the student can approve it, `pending` means it is
+ * still being read, `failed` means the file could not be read at all.
+ */
+export type NoteSource = {
+  noteId: string;
+  text: string;
+  approved: boolean;
+  provider: NoteSourceProvider | null;
+  editedAt: string | null;
+  pages: number;
+  state: "approved" | "ready" | "pending" | "failed" | "none";
+  truncated: boolean;
+  pagesDone: number;
+  pagesTotal: number;
+  minChars: number;
+  maxChars: number;
 };
 
 export type NoteSyncChange = {
@@ -181,6 +216,10 @@ export type NoteSyncChange = {
   body?: string;
   sourceType?: "typed" | "audio" | "file";
   noteKind?: NoteKind;
+  // Present only when the reviewed source is being approved/pushed. Omitted on
+  // every other edit so a title change never re-sends a whole document.
+  sourceText?: string;
+  sourceProvider?: NoteSourceProvider;
   updatedAt?: string;
 };
 

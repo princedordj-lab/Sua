@@ -447,6 +447,8 @@ async function runOne(
     kind: GenerationKind;
     jobId: string | null;
     manual: boolean;
+    // The approved source changed, so the server rebuilds every material.
+    fromSource: boolean;
   },
 ) {
   const token = await deps.getAuthToken();
@@ -494,9 +496,13 @@ async function runOne(
     let job;
     try {
       // Only a manual row (an explicit student tap on finished work) may ask
-      // the server to re-run a completed kind — and even that regenerates the
+      // the server to re-run a completed kind - and even that regenerates the
       // study set only, never the note body. Every automatic POST adopts.
-      job = await jobsApi.create(token, itemName.noteId, itemName.kind, itemName.manual);
+      // `fromSource` goes further: the approved text changed, so the server
+      // resets every material and the stored run source/checkpoints.
+      job = await jobsApi.create(token, itemName.noteId, itemName.kind, itemName.manual, {
+        fromSource: itemName.fromSource,
+      });
     } catch (error) {
       // A delete that landed on the server first answers 404; the note is
       // gone, so the request is moot rather than retryable.

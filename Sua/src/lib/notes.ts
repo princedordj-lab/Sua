@@ -43,6 +43,14 @@ export type Note = {
   // share groupId; the original note is partIndex 0 (the overview).
   groupId: string | null;
   partIndex: number | null;
+  // The approved source text (the create-note review step). Server-owned once
+  // pushed; edited on this device through `saveNote({ sourceText })`. Null on a
+  // note whose source has never been reviewed or fetched.
+  sourceText: string | null;
+  // True while the local source text has not been acknowledged by the server.
+  // Read by the source editor so an unsent edit is not replaced by the server's
+  // older copy on the next open.
+  sourceDirty: boolean;
   createdAt: string;
   updatedAt: string;
   syncState: NoteSyncState;
@@ -417,6 +425,36 @@ const MIGRATIONS: ((db: SQLiteDatabase) => Promise<void>)[] = [
       );
     }
   },
+  // 16 — the editable source (the create-note review step) and the "rebuild
+  // from a corrected source" flag.
+  //
+  // `source_text` is the approved source the server generates from once it has
+  // been pushed. `source_dirty` is 1 while the local copy has not been
+  // acknowledged, which is what makes an unrelated edit later in the session
+  // re-send it instead of dropping it from the queued upsert.
+  //
+  // `generation_queue.from_source` marks a rebuild whose source changed: the
+  // server must reset every material AND the stored run source and checkpoints,
+  // which a plain regenerate does not do.
+  async (db) => {
+    const noteColumns = await db.getAllAsync<{ name: string }>("PRAGMA table_info(notes)");
+    if (!noteColumns.some((column) => column.name === "source_text")) {
+      await db.execAsync("ALTER TABLE notes ADD COLUMN source_text TEXT");
+    }
+    if (!noteColumns.some((column) => column.name === "source_dirty")) {
+      await db.execAsync(
+        "ALTER TABLE notes ADD COLUMN source_dirty INTEGER NOT NULL DEFAULT 0",
+      );
+    }
+    const queueColumns = await db.getAllAsync<{ name: string }>(
+      "PRAGMA table_info(generation_queue)",
+    );
+    if (!queueColumns.some((column) => column.name === "from_source")) {
+      await db.execAsync(
+        "ALTER TABLE generation_queue ADD COLUMN from_source INTEGER NOT NULL DEFAULT 0",
+      );
+    }
+  },
 ];
 
 export async function migrateDb(db: SQLiteDatabase) {
@@ -448,6 +486,8 @@ function rowToNote(row: Record<string, unknown>): Note {
     noteKind: (row.note_kind as NoteKind) ?? "note",
     groupId: row.group_id == null ? null : String(row.group_id),
     partIndex: row.part_index == null ? null : Number(row.part_index),
+    sourceText: row.source_text == null ? null : String(row.source_text),
+    sourceDirty: Number(row.source_dirty ?? 0) === 1,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
     syncState: row.sync_state as NoteSyncState,
@@ -487,18 +527,44 @@ export async function saveNote(
   input: Pick<Note, "id" | "courseId" | "title" | "body" | "sourceType"> & {
     sourceRef?: string | null;
     noteKind?: NoteKind;
+    /**
+     * The approved source text. Omitted by every ordinary save; supplied by the
+     * source editor, which is the only writer that owns it.
+     *
+     * An edit that is still unsent has to ride along with the NEXT save too —
+     * the autosave two seconds later would otherwise replace the queued upsert
+     * with a payload that has no source in it, and the correction would never
+     * reach the server. `source_dirty` is what remembers that until the push is
+     * acknowledged.
+     */
+    sourceText?: string;
   },
 ) {
   // Editor autosave and draft-blur both call this; neither may undo a delete.
   if (await isNoteTombstoned(db, input.id)) return null;
   const now = new Date().toISOString();
+  const existing = await db.getFirstAsync<{ source_text: string | null; source_dirty: number }>(
+    "SELECT source_text, source_dirty FROM notes WHERE id = ?",
+    input.id,
+  );
+  // The server never lets an empty push wipe a stored source, so a blank local
+  // value is "no change" here too.
+  const edited = (input.sourceText ?? "").trim();
+  const sourceDirty = edited
+    ? 1
+    : Number(existing?.source_dirty ?? 0) === 1
+      ? 1
+      : 0;
+  const sourceText = edited || (sourceDirty ? existing?.source_text ?? null : null);
   await db.runAsync(
-    `INSERT INTO notes (id, course_id, title, body, source_type, source_ref, note_kind, created_at, updated_at, sync_state)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+    `INSERT INTO notes (id, course_id, title, body, source_type, source_ref, note_kind, source_text, source_dirty, created_at, updated_at, sync_state)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
      ON CONFLICT(id) DO UPDATE SET course_id = excluded.course_id,
        title = excluded.title, body = excluded.body,
        source_ref = COALESCE(excluded.source_ref, notes.source_ref),
        note_kind = COALESCE(?, notes.note_kind),
+       source_text = COALESCE(excluded.source_text, notes.source_text),
+       source_dirty = excluded.source_dirty,
        updated_at = excluded.updated_at, sync_state = 'pending'`,
     input.id,
     input.courseId,
@@ -507,6 +573,8 @@ export async function saveNote(
     input.sourceType,
     input.sourceRef ?? null,
     input.noteKind ?? "note",
+    sourceText,
+    sourceDirty,
     now,
     now,
     input.noteKind ?? null,
@@ -526,6 +594,8 @@ export async function saveNote(
       body: input.body,
       sourceType: input.sourceType,
       noteKind: input.noteKind,
+      // Only while unsent: a 400 KB document must not ride on every title edit.
+      ...(sourceDirty && sourceText ? { sourceText } : {}),
       updatedAt: now,
     }),
     now,
@@ -820,6 +890,14 @@ async function syncPendingNotesNow(db: SQLiteDatabase, token: string) {
       }
       if (item.operation === "upsert") {
         await db.runAsync("UPDATE notes SET sync_state = 'synced' WHERE id = ?", item.entityId);
+        // The server now holds the source this device sent: it no longer has to
+        // ride on the next upsert. A note with no source is unaffected.
+        if (status === "accepted") {
+          await db.runAsync(
+            "UPDATE notes SET source_dirty = 0 WHERE id = ? AND source_dirty = 1",
+            item.entityId,
+          );
+        }
       }
       await db.runAsync("DELETE FROM sync_queue WHERE id = ?", item.id);
     }
@@ -1874,6 +1952,9 @@ export type GenerationQueueItem = {
   // generation already finished. Any other row adopts the server's job truth
   // first, so a stale row cannot silently re-spend a finished run.
   manual: boolean;
+  // The note's approved source changed, so the server must reset every material
+  // and the stored run source/checkpoints — not just the requested kind.
+  fromSource: boolean;
   attempts: number;
   error: string | null;
   createdAt: string;
@@ -1888,6 +1969,7 @@ function rowToGeneration(row: Record<string, unknown>): GenerationQueueItem {
     kind: (row.kind as GenerationKind) ?? "study_set",
     jobId: row.job_id == null ? null : String(row.job_id),
     manual: Number(row.manual ?? 0) === 1,
+    fromSource: Number(row.from_source ?? 0) === 1,
     attempts: Number(row.attempts),
     error: row.error == null ? null : String(row.error),
     createdAt: String(row.created_at),
@@ -1898,24 +1980,43 @@ function rowToGeneration(row: Record<string, unknown>): GenerationQueueItem {
 // One live request per note; re-queuing a failed note replaces the row.
 // `manual` marks an explicit student tap on a note whose generation already
 // finished (a regenerate): only such rows may re-submit a finished kind.
+//
+// `fromSource` says the approved source itself changed, so the server rebuilds
+// every material instead of just the requested kind. It implies `manual` — only
+// a student edits a source — and it upgrades a row that is already queued:
+// dropping the flag would leave the row generating from the text the student
+// just corrected.
 export async function enqueueGeneration(
   db: SQLiteDatabase,
   noteId: string,
   kind: GenerationKind = "study_set",
   manual = false,
+  options: { fromSource?: boolean } = {},
 ) {
+  const fromSource = options.fromSource === true;
+  const isManual = manual || fromSource;
   const now = new Date().toISOString();
   const existing = await db.getFirstAsync<{ id: number }>(
     "SELECT id FROM generation_queue WHERE note_id = ? AND state IN ('queued', 'active')",
     noteId,
   );
-  if (existing) return existing.id;
+  if (existing) {
+    if (fromSource) {
+      await db.runAsync(
+        "UPDATE generation_queue SET from_source = 1, manual = 1, updated_at = ? WHERE id = ?",
+        now,
+        existing.id,
+      );
+    }
+    return existing.id;
+  }
   await setNoteAiState(db, noteId, "queued");
   const result = await db.runAsync(
-    "INSERT INTO generation_queue (note_id, kind, manual, state, attempts, created_at, updated_at) VALUES (?, ?, ?, 'queued', 0, ?, ?)",
+    "INSERT INTO generation_queue (note_id, kind, manual, from_source, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, 'queued', 0, ?, ?)",
     noteId,
     kind,
-    manual ? 1 : 0,
+    isManual ? 1 : 0,
+    fromSource ? 1 : 0,
     now,
     now,
   );

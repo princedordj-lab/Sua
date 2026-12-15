@@ -226,6 +226,11 @@ export const notePipeline = {
   // A source with less readable text than this cannot produce a note at all;
   // fail with the student-facing message instead of writing an empty note.
   minSourceChars: int("MIN_SOURCE_CHARS", 40),
+  // Bound on a student-approved source (the create-note review step). It is
+  // what keeps one PUT inside the dedicated 2 MB JSON mount and keeps the
+  // review editor a single readable document: roughly a 200-page textbook,
+  // after which the uploaded/chunked path is the honest home for the file.
+  approvedSourceMaxChars: int("APPROVED_SOURCE_MAX_CHARS", 400_000),
   // Hard cap on OCR calls for one job: a 200-page scan is not one reference.
   maxOcrPages: int("MAX_OCR_PAGES", 20),
   ocrScale: Number(process.env.OCR_PAGE_SCALE ?? 2) || 2,
