@@ -37,6 +37,12 @@ app.use(
 // default would reject a clip with a 413.
 app.use("/api/chat/speech", express.json({ limit: "8mb" }));
 
+// A reviewed source is the student's whole document as text (up to
+// APPROVED_SOURCE_MAX_CHARS), which the global 100 kB parser would reject with a
+// 413. Mounted before it for the same reason as the voice clips above. The
+// limit is deliberately narrow to this one route.
+app.use("/api/notes/:noteId/source", express.json({ limit: "2mb" }));
+
 app.use(express.json());
 
 

@@ -11,10 +11,20 @@ import {
   triggerAssetExtraction,
 } from "../lib/processing/start.js";
 import { STALE_RUNNING_MS } from "../lib/extraction.js";
+import { approvedSourceSegments, buildTranscript } from "../lib/note-pipeline.js";
+import { notePipeline } from "../config/ai-pipeline.js";
 
 export const notesRouter = Router();
 
 const NOTE_KINDS = new Set(["note", "reference"]);
+// Only these labels are stored on a source edit; they are diagnostic metadata,
+// never behaviour. An unknown value is stored as "reviewed_server".
+const SOURCE_PROVIDERS = new Set([
+  "client_pdf",
+  "client_docx",
+  "client_text",
+  "reviewed_server",
+]);
 
 // The asset projection every note read serves, and the include that carries it.
 // Three routes need the same shape (course pull, single note, sync conflicts),
@@ -59,6 +69,11 @@ function shapeNote(note) {
     groupId: note.groupId ?? null,
     partIndex: note.partIndex ?? null,
     sourceAssetId: note.sourceAssetId ?? null,
+    // Additive flags only — the source text itself is fetched from
+    // /notes/:noteId/source so a course pull never carries it.
+    hasSource: Boolean((note.sourceText ?? "").trim()),
+    sourceEditedAt: note.sourceEditedAt ?? null,
+    sourceProvider: note.sourceProvider ?? null,
     createdAt: note.createdAt,
     updatedAt: note.updatedAt,
     assets: note.assets?.map((asset) => ({
@@ -144,6 +159,157 @@ notesRouter.get("/tombstones", async (req, res) => {
     deleted,
     cursor: last ? { deletedAt: last.deletedAt, id: last.id } : null,
   });
+});
+
+// ---------------------------------------------------------------------------
+// Source (the create-note review step)
+//
+// Two ingestion paths converge on `Note.sourceText`: a document the browser
+// extracted locally has no asset at all, and a reviewed upload must generate
+// from the text the student approved rather than the raw chunk rows. These two
+// routes are the only way in and out of it. Kept off `shapeNote` on purpose —
+// a course pull must not start shipping megabytes of source text through the
+// hydration burst.
+// ---------------------------------------------------------------------------
+
+const sourceAssetsOf = (note) =>
+  (note.assets ?? []).filter((asset) => asset.status === "active");
+
+/**
+ * What the client should say and do next. `approved` means generation will read
+ * the stored source; otherwise it will read the chunk rows.
+ */
+function sourceStateOf(note, chunkCount) {
+  if ((note.sourceText ?? "").trim()) return "approved";
+  if (chunkCount > 0) return "ready";
+  const states = sourceAssetsOf(note).map((asset) => asset.extractState ?? "none");
+  if (states.some((state) => state === "failed")) return "failed";
+  // `pendings`/`running` cover both the page-wise pass and a parked provider
+  // parse, so the client keeps polling instead of reporting an empty document.
+  if (states.some((state) => state === "pending" || state === "running")) return "pending";
+  return "none";
+}
+
+function shapeSource(note, chunks) {
+  const assets = sourceAssetsOf(note);
+  const approved = String(note.sourceText ?? "").trim();
+  const segments = approved
+    ? approvedSourceSegments(approved)
+    : chunks.map((chunk) => ({
+        index: chunk.index,
+        label: chunk.label ?? (chunk.startPage ? `p. ${chunk.startPage}` : null),
+        text: chunk.text,
+      }));
+  return {
+    noteId: note.id,
+    // Exactly what the next generation will read: `assembleSource` builds the
+    // same transcript from the same pieces.
+    text: approved || buildTranscript(segments),
+    approved: Boolean(approved),
+    provider: note.sourceProvider ?? null,
+    editedAt: note.sourceEditedAt ?? null,
+    pages: segments.length,
+    state: sourceStateOf(note, chunks.length),
+    truncated: assets.some((asset) => asset.truncated),
+    pagesDone: assets.reduce((sum, asset) => sum + (asset.pagesDone ?? 0), 0),
+    pagesTotal: assets.reduce((sum, asset) => sum + (asset.pagesTotal ?? 0), 0),
+    minChars: notePipeline.minSourceChars,
+    maxChars: notePipeline.approvedSourceMaxChars,
+  };
+}
+
+// `?assets=0` skips the chunk read for a client that only wants the state.
+notesRouter.get("/:noteId/source", async (req, res) => {
+  const identity = await identityFromRequest(req);
+  const loaded = await withUser(identity.clerkId, async (tx) => {
+    const user = await requireUser(tx, identity);
+    const note = await tx.note.findFirst({
+      where: { id: req.params.noteId, userId: user.id },
+      select: {
+        id: true,
+        sourceText: true,
+        sourceEditedAt: true,
+        sourceProvider: true,
+        assets: { select: { id: true, status: true, extractState: true, truncated: true, pagesDone: true, pagesTotal: true } },
+      },
+    });
+    if (!note) return null;
+    if (String(note.sourceText ?? "").trim()) return { note, chunks: [] };
+    const assetIds = note.assets
+      .filter((asset) => asset.status === "active")
+      .map((asset) => asset.id);
+    const chunks = assetIds.length && req.query?.assets !== "0"
+      ? await tx.sourceChunk.findMany({
+          where: { assetId: { in: assetIds }, userId: user.id },
+          // Asset creation order first (one asset is the normal case), then the
+          // page index inside it, which is the order the file reads in.
+          orderBy: [{ assetId: "asc" }, { index: "asc" }],
+          select: { index: true, label: true, startPage: true, text: true },
+        })
+      : [];
+    return { note, chunks };
+  });
+  if (!loaded) return res.status(404).json({ error: "Note not found" });
+  res.json(shapeSource(loaded.note, loaded.chunks));
+});
+
+// Approve (or re-approve) the source. Idempotent: the same text twice is the
+// same result, and an empty body never wipes a stored source — the same rule
+// `/sync` applies to the note body, for the same reason (a device that has not
+// fetched the source yet must not erase it).
+notesRouter.put("/:noteId/source", async (req, res) => {
+  const identity = await identityFromRequest(req);
+  const raw = req.body?.text;
+  if (typeof raw !== "string") {
+    return res.status(400).json({ error: "text is required" });
+  }
+  const text = raw.replace(/\r\n/g, "\n").trim();
+  const minChars = notePipeline.minSourceChars;
+  const maxChars = notePipeline.approvedSourceMaxChars;
+  if (!text) {
+    return res.status(400).json({ error: "Add some text before saving the source." });
+  }
+  if (text.length < minChars) {
+    return res.status(400).json({
+      error: `Add at least ${minChars} characters before saving the source.`,
+    });
+  }
+  if (text.length > maxChars) {
+    return res.status(413).json({
+      error: `That source is ${text.length.toLocaleString()} characters. The limit is ${maxChars.toLocaleString()} — upload the file instead.`,
+    });
+  }
+  const provider = SOURCE_PROVIDERS.has(req.body?.provider)
+    ? req.body.provider
+    : "reviewed_server";
+
+  const updated = await withUser(identity.clerkId, async (tx) => {
+    const user = await requireUser(tx, identity);
+    const note = await tx.note.findFirst({
+      where: { id: req.params.noteId, userId: user.id },
+      select: { id: true, sourceProvider: true },
+    });
+    if (!note) return null;
+    return tx.note.update({
+      where: { id: note.id },
+      data: {
+        sourceText: text,
+        sourceEditedAt: new Date(),
+        sourceProvider: provider,
+      },
+      select: {
+        id: true,
+        sourceText: true,
+        sourceEditedAt: true,
+        sourceProvider: true,
+        assets: { select: { id: true, status: true, extractState: true, truncated: true, pagesDone: true, pagesTotal: true } },
+      },
+    });
+  });
+  if (!updated) return res.status(404).json({ error: "Note not found" });
+  // The client replaces its editor with this: the returned text is the stored,
+  // trimmed source, not an optimistic echo of the request.
+  res.json(shapeSource(updated, []));
 });
 
 // Single note by id — the web viewer is link-addressed (/app/note/:id) and has
@@ -339,6 +505,19 @@ notesRouter.post("/sync", async (req, res) => {
         const incomingBody = change.body;
         const keepStoredBody =
           !incomingBody.trim() && Boolean((existing?.body ?? "").trim());
+        // The reviewed source rides in the same upsert so an offline edit is one
+        // queued change, not a second request after the note lands. Same no-wipe
+        // rule as the body: an empty value never replaces a stored source. No
+        // minimum here — a short edit during a sync must not be lost; generation
+        // applies `minSourceChars` when the student asks for it.
+        const incomingSource =
+          typeof change.sourceText === "string"
+            ? change.sourceText.replace(/\r\n/g, "\n").trim()
+            : "";
+        if (incomingSource.length > notePipeline.approvedSourceMaxChars) {
+          chunkResults.push({ id: change.id, status: "rejected", reason: "source too large" });
+          continue;
+        }
         const data = {
           courseId: change.courseId,
           title: change.title,
@@ -349,6 +528,15 @@ notesRouter.post("/sync", async (req, res) => {
             ? change.noteKind
             : existing?.noteKind ?? "note",
           ...(parsedUpdatedAt ? { updatedAt: parsedUpdatedAt } : {}),
+          ...(incomingSource
+            ? {
+                sourceText: incomingSource,
+                sourceEditedAt: parsedUpdatedAt ?? new Date(),
+                sourceProvider: SOURCE_PROVIDERS.has(change.sourceProvider)
+                  ? change.sourceProvider
+                  : "reviewed_server",
+              }
+            : {}),
         };
         const note = existing
           ? await tx.note.update({ where: { id: existing.id }, data })

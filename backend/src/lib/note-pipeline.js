@@ -152,7 +152,7 @@ export function buildTranscript(segments) {
  * (`## p. 12`, `## Slide 4`). A document's own Markdown headings must never be
  * mistaken for page markers, so every `## ` line has to be one of ours.
  */
-function pageMarkedSegments(value) {
+export function pageMarkedSegments(value) {
   const input = String(value ?? "").trim();
   if (!input) return null;
   const headings = [...input.matchAll(/^##\s+(.+)$/gm)].map((match) => match[1].trim());
@@ -161,6 +161,23 @@ function pageMarkedSegments(value) {
     /^p\.\s*\d+$/i.test(label) || /^Slide\s+\d+$/i.test(label);
   if (!headings.every(isPageMarker)) return null;
   return parseTranscript(input);
+}
+
+/**
+ * Segments of a student-approved source (`Note.sourceText`, the review step).
+ *
+ * Page markers re-split into labelled segments so page provenance survives into
+ * the writer and the reader. Anything else — a DOCX extraction's own Markdown
+ * headings, an edited paste — stays ONE segment: a `## Course outline` line must
+ * never be read as a page break, and the approved text is exactly what the
+ * student signed off on.
+ */
+export function approvedSourceSegments(value) {
+  const input = text(value);
+  if (!input) return [];
+  const marked = pageMarkedSegments(input);
+  if (marked?.length) return marked;
+  return [{ index: 1, label: null, text: input }];
 }
 
 /** Parse a previously persisted labelled transcript back into segments. */
@@ -221,6 +238,11 @@ export function sourceFromText(value, options = {}) {
  * Returns the prepared `source`, or null when the long-file path must run.
  */
 export function singlePassSource(note, chunks) {
+  // An approved source IS the source. Its chunk rows are the pre-review
+  // extraction, so letting this shortcut read them would generate from text the
+  // student already corrected (or, on a browser-extracted note, from rows that
+  // do not exist at all).
+  if (text(note.sourceText)) return null;
   if (!chunks?.rows?.length) return null;
   if (!(notePipeline.shortSourceChars > 0)) return null;
   const assets = (note.assets ?? []).filter(
@@ -271,6 +293,7 @@ export function singlePassSource(note, chunks) {
  * this kind of note), in which case the caller keeps the long-file path.
  */
 export async function assembledShortSource(note, deps, chunks) {
+  if (text(note.sourceText)) return null;
   if (!(notePipeline.shortSourceChars > 0)) return null;
   const assets = (note.assets ?? []).filter(
     (asset) => asset.status === "active" && asset.publicId !== "pending",
@@ -467,7 +490,15 @@ export async function assembleSource(note, deps) {
   let truncated = false;
   let pageCount = 0;
 
-  if (sourceType === "typed") {
+  // The student-approved source comes first and replaces extraction entirely.
+  // Load-bearing for a browser-extracted note: it has no asset row, so without
+  // this branch assembly falls through to `parseTranscript(transcript)` on an
+  // empty column and reports the file as unreadable.
+  const approved = text(note.sourceText);
+  if (approved) {
+    for (const segment of approvedSourceSegments(approved)) segments.push(segment);
+    pageCount = segments.length;
+  } else if (sourceType === "typed") {
     const typed = typedSourceOf(note);
     if (typed) {
       segments.push({ index: 1, label: null, text: typed });

@@ -1,6 +1,8 @@
 import type {
   AssetKind,
   GenerationKind,
+  NoteSource,
+  NoteSourceProvider,
   NoteSyncChange,
   PushTokenStatus,
   ServerAsset,
@@ -296,6 +298,29 @@ export const notesApi = {
       { token },
     );
   },
+  // The approved source. `statsOnly` asks for the state without the text, which
+  // is what a screen wants when it only needs to know whether there is anything
+  // to review — a poll must not re-download a whole document.
+  source: (token: string, noteId: string, options: { statsOnly?: boolean } = {}) =>
+    apiRequest<NoteSource>(
+      `/notes/${noteId}/source${options.statsOnly ? "?assets=0" : ""}`,
+      { token, timeoutMs: 20_000 },
+    ),
+  // Approve (or re-approve) the source. The answer is the stored, trimmed text —
+  // the caller replaces its editor with it rather than trusting its own copy.
+  putSource: (
+    token: string,
+    noteId: string,
+    input: { text: string; provider: NoteSourceProvider },
+  ) =>
+    apiRequest<NoteSource>(`/notes/${noteId}/source`, {
+      method: "PUT",
+      token,
+      // A source is up to 400k characters: several seconds on a slow connection,
+      // and the default request budget would time out a legitimate upload.
+      timeoutMs: 60_000,
+      body: JSON.stringify(input),
+    }),
 };
 
 export const uploadsApi = {
@@ -324,16 +349,26 @@ export const jobsApi = {
   // `regenerate` is the only permission to re-run a kind the server already
   // completed (and even then the server keeps the note body and rebuilds the
   // study set). Automatic callers never send it.
+  //
+  // `fromSource` says the note's approved source just changed, so every material
+  // written from the old text must be redone: the server resets them all and
+  // drops the stored run source and its checkpoints.
   create: (
     token: string,
     noteId: string,
     kind?: GenerationKind,
     regenerate?: boolean,
+    options: { fromSource?: boolean } = {},
   ) =>
     apiRequest<ServerJob | null>("/jobs", {
       method: "POST",
       token,
-      body: JSON.stringify({ noteId, kind, regenerate }),
+      body: JSON.stringify({
+        noteId,
+        kind,
+        regenerate,
+        ...(options.fromSource ? { fromSource: true } : {}),
+      }),
     }),
   get: (token: string, id: string) => apiRequest<ServerJob>(`/jobs/${id}`, { token }),
   latestForNote: (token: string, noteId: string, kind?: GenerationKind) =>
