@@ -21,6 +21,9 @@
 import assert from "node:assert/strict";
 import {
   APPROVED_SOURCE_MAX_CHARS,
+  LOCAL_EXTRACTION_MAX_BYTES,
+  LOCAL_EXTRACTION_MAX_PAGES,
+  LOCAL_REVIEW_MAX_CHARS,
   MIN_SOURCE_CHARS,
   assembleSegments,
   canReviewLocally,
@@ -260,6 +263,28 @@ function buildScannedPdf() {
   assert.equal(canReviewLocally({ name: "a.txt", size: 1024 }), true);
   assert.equal(canReviewLocally({ name: "a.txt", size: 40 * 1024 * 1024 }), false);
   assert.ok(APPROVED_SOURCE_MAX_CHARS > MIN_SOURCE_CHARS);
+
+  // Large documents never get parsed or reviewed in the browser: the local
+  // budget is deliberately below the server's review ceiling.
+  assert.ok(LOCAL_REVIEW_MAX_CHARS < APPROVED_SOURCE_MAX_CHARS);
+  assert.ok(LOCAL_EXTRACTION_MAX_PAGES <= 100);
+  assert.equal(
+    checkLocalExtraction({ name: "a.pdf", size: LOCAL_EXTRACTION_MAX_BYTES, format: "pdf" }).ok,
+    true,
+    "a file at the local byte cap is still parsed here",
+  );
+  assert.equal(
+    checkLocalExtraction({ name: "a.pdf", size: LOCAL_EXTRACTION_MAX_BYTES + 1, format: "pdf" }).ok,
+    false,
+    "a file over the local byte cap goes to the server",
+  );
+
+  const longText = "x".repeat(LOCAL_REVIEW_MAX_CHARS + 1);
+  const tooLongLocally = await extractDocument(fakeFile("long.txt", longText));
+  assert.equal(tooLongLocally.status, "needs-server");
+  assert.equal(tooLongLocally.reason, "too-large", "over-budget text is never reviewed locally");
+  const atCap = await extractDocument(fakeFile("cap.txt", "x".repeat(LOCAL_REVIEW_MAX_CHARS)));
+  assert.equal(atCap.status, "ok", "text at the local review cap is still reviewed here");
   console.log("✓ 7. Unsupported, oversized and unreadable files all fall back to the uploader");
 }
 

@@ -24,8 +24,10 @@ import {
   assembleSource,
   assembledShortSource,
   buildTranscript,
+  chunkSegments,
   singlePassSource,
 } from "../src/lib/note-pipeline.js";
+import { notePipeline } from "../src/config/ai-pipeline.js";
 import {
   MATERIALS,
   MATERIAL_STATES,
@@ -209,6 +211,68 @@ Photosynthesis converts light energy into chemical energy.
     );
   }
   console.log("✓ 6. A source edit resets every material; a plain retry keeps finished work");
+}
+
+// ---------------------------------------------------------------------------
+// 7. Server-side approval composes the same transcript as GET
+// ---------------------------------------------------------------------------
+{
+  const rows = [
+    { index: 1, label: null, startPage: 1, text: "Page one text." },
+    { index: 2, label: "Slide 4", startPage: null, text: "Slide four text." },
+  ];
+  const transcript = buildTranscript(chunkSegments(rows));
+  assert.equal(
+    transcript,
+    "## p. 1\n\nPage one text.\n\n## Slide 4\n\nSlide four text.",
+    "chunk rows carry their page/slide labels into the stored source",
+  );
+  const segments = approvedSourceSegments(transcript);
+  assert.equal(segments.length, 2, "page-marked chunks re-split into pages");
+  assert.equal(segments[0].label, "p. 1");
+  assert.equal(segments[1].label, "Slide 4");
+  assert.equal(
+    buildTranscript(segments),
+    transcript,
+    "approving that transcript is the identity on the next GET",
+  );
+  console.log("✓ 7. Server-side approval composes the GET transcript byte for byte");
+}
+
+// ---------------------------------------------------------------------------
+// 8. A document too long to review runs from its chunks without an approval
+// ---------------------------------------------------------------------------
+{
+  const note = baseNote({
+    sourceText: null,
+    assets: [
+      {
+        id: "asset-1",
+        kind: "document",
+        status: "active",
+        publicId: "file-1",
+        truncated: false,
+        createdAt: new Date(0),
+      },
+    ],
+  });
+  const overlong = "x".repeat(notePipeline.shortSourceChars + 100);
+  const longChunks = {
+    rows: [{ index: 1, label: "p. 1", startPage: 1, endPage: 1, text: overlong }],
+  };
+  assert.equal(
+    singlePassSource(note, longChunks),
+    null,
+    "an overlong document skips the single-pass shortcut and runs the long-file path",
+  );
+  const shortChunks = {
+    rows: [{ index: 1, label: "p. 1", startPage: 1, endPage: 1, text: PDF_TEXT }],
+  };
+  const shortcut = singlePassSource(note, shortChunks);
+  assert.ok(shortcut, "a short document without an approval still reads its chunk rows");
+  assert.ok(shortcut.rawText.includes("dU = Q - W"), "the chunk text reaches the writer");
+  assert.equal(shortcut.segments[0].label, "p. 1", "page provenance survives");
+  console.log("✓ 8. No approval → documents generate from their stored chunks");
 }
 
 console.log("\nAll student-approved source checks passed.");

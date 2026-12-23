@@ -430,8 +430,8 @@ const MIGRATIONS: ((db: SQLiteDatabase) => Promise<void>)[] = [
   //
   // `source_text` is the approved source the server generates from once it has
   // been pushed. `source_dirty` is 1 while the local copy has not been
-  // acknowledged, which is what makes an unrelated edit later in the session
-  // re-send it instead of dropping it from the queued upsert.
+  // acknowledged; the sync drain pushes it through PUT /notes/:id/source, never
+  // on the small /notes/sync payload, and clears the flag only on success.
   //
   // `generation_queue.from_source` marks a rebuild whose source changed: the
   // server must reset every material AND the stored run source and checkpoints,
@@ -531,11 +531,12 @@ export async function saveNote(
      * The approved source text. Omitted by every ordinary save; supplied by the
      * source editor, which is the only writer that owns it.
      *
-     * An edit that is still unsent has to ride along with the NEXT save too —
-     * the autosave two seconds later would otherwise replace the queued upsert
-     * with a payload that has no source in it, and the correction would never
-     * reach the server. `source_dirty` is what remembers that until the push is
-     * acknowledged.
+     * The text is deliberately kept OUT of the queued upsert payload: /notes/sync
+     * has a 100 kB JSON limit, so a large document there is a guaranteed 413.
+     * `source_dirty` records that a separate PUT /notes/:id/source is owed; the
+     * drain sends it after the metadata row exists and clears the flag only when
+     * the server accepts it. An unrelated save later in the session leaves both
+     * the stored text and its dirty flag intact.
      */
     sourceText?: string;
   },
@@ -594,8 +595,8 @@ export async function saveNote(
       body: input.body,
       sourceType: input.sourceType,
       noteKind: input.noteKind,
-      // Only while unsent: a 400 KB document must not ride on every title edit.
-      ...(sourceDirty && sourceText ? { sourceText } : {}),
+      // Never the source text: it travels on PUT /notes/:id/source instead, so
+      // a large document never reaches the 100 kB /notes/sync parser.
       updatedAt: now,
     }),
     now,
@@ -724,11 +725,15 @@ export async function pendingSyncCount(db: SQLiteDatabase) {
  * accept a job for a note id it has never seen, and the 404 would burn a retry.
  */
 export async function isNotePendingSync(db: SQLiteDatabase, noteId: string) {
-  const row = await db.getFirstAsync<{ id: number }>(
-    "SELECT id FROM sync_queue WHERE entity = 'note' AND entity_id = ? LIMIT 1",
+  const row = await db.getFirstAsync<{ pending: number }>(
+    `SELECT (
+       EXISTS(SELECT 1 FROM sync_queue WHERE entity = 'note' AND entity_id = ?)
+       OR EXISTS(SELECT 1 FROM notes WHERE id = ? AND source_dirty = 1)
+     ) AS pending`,
+    noteId,
     noteId,
   );
-  return Boolean(row);
+  return Boolean(row?.pending);
 }
 
 /**
@@ -845,74 +850,126 @@ async function syncPendingNotesNow(db: SQLiteDatabase, token: string) {
   const queue = await db.getAllAsync<SyncQueueItem>(
     "SELECT * FROM sync_queue ORDER BY id ASC LIMIT 100",
   );
-  if (!queue.length) return 0;
 
-  // Several saves of the same note can queue up offline; only the newest
-  // change per note matters (its payload carries the latest updatedAt).
-  const latestByEntity = new Map<string, SyncQueueItem>();
-  for (const item of queue) latestByEntity.set(item.entityId, item);
-  const batch = [...latestByEntity.values()].sort((a, b) => a.id - b.id);
+  let synced = 0;
+  if (queue.length) {
+    // Several saves of the same note can queue up offline; only the newest
+    // change per note matters (its payload carries the latest updatedAt).
+    const latestByEntity = new Map<string, SyncQueueItem>();
+    for (const item of queue) latestByEntity.set(item.entityId, item);
+    const batch = [...latestByEntity.values()].sort((a, b) => a.id - b.id);
 
-  const changes = batch.map((item) => ({
-    operation: item.operation,
-    id: item.entityId,
-    ...(item.operation === "upsert" ? JSON.parse(item.payload) : {}),
-  }));
-  const response = await notesApi.sync(token, changes);
-  const results = new Map<string, SyncResult>(
-    (response.results ?? []).map((result) => [result.id, result]),
-  );
+    const changes = batch.map((item) => ({
+      operation: item.operation,
+      id: item.entityId,
+      ...(item.operation === "upsert" ? JSON.parse(item.payload) : {}),
+    }));
+    const response = await notesApi.sync(token, changes);
+    const results = new Map<string, SyncResult>(
+      (response.results ?? []).map((result) => [result.id, result]),
+    );
 
-  await db.withTransactionAsync(async () => {
-    for (const item of batch) {
-      const status = results.get(item.entityId)?.status ?? "accepted";
-      if (status === "deleted") {
-        // The server holds a tombstone for this id, so the note is gone for
-        // good. Purge every local trace — cards, quizzes, attempts, files —
-        // and remember it so a pull can't re-add it.
-        await deleteNoteFilesLocally(db, item.entityId);
-        await markNoteTombstoned(db, item.entityId);
-        await purgeNoteRowsLocally(db, item.entityId);
-        await db.runAsync("DELETE FROM sync_queue WHERE id = ?", item.id);
-        continue;
-      }
-      if (status === "rejected") {
-        // Unrecoverable (bad course, foreign id, malformed payload): drop the
-        // queue row and flag the note so it is not silently shown as synced.
+    await db.withTransactionAsync(async () => {
+      for (const item of batch) {
+        const status = results.get(item.entityId)?.status ?? "accepted";
+        if (status === "deleted") {
+          // The server holds a tombstone for this id, so the note is gone for
+          // good. Purge every local trace — cards, quizzes, attempts, files —
+          // and remember it so a pull can't re-add it.
+          await deleteNoteFilesLocally(db, item.entityId);
+          await markNoteTombstoned(db, item.entityId);
+          await purgeNoteRowsLocally(db, item.entityId);
+          await db.runAsync("DELETE FROM sync_queue WHERE id = ?", item.id);
+          continue;
+        }
+        if (status === "rejected") {
+          // Unrecoverable (bad course, foreign id, malformed payload): drop the
+          // queue row and flag the note so it is not silently shown as synced.
+          if (item.operation === "upsert") {
+            await db.runAsync(
+              "UPDATE notes SET sync_state = 'error' WHERE id = ?",
+              item.entityId,
+            );
+          }
+          await db.runAsync("DELETE FROM sync_queue WHERE id = ?", item.id);
+          continue;
+        }
         if (item.operation === "upsert") {
+          // A dirty source still owed to PUT /notes/:id/source keeps the note
+          // pending until that separate request is accepted.
+          const dirty = await db.getFirstAsync<{ dirty: number }>(
+            "SELECT source_dirty AS dirty FROM notes WHERE id = ?",
+            item.entityId,
+          );
           await db.runAsync(
-            "UPDATE notes SET sync_state = 'error' WHERE id = ?",
+            "UPDATE notes SET sync_state = ? WHERE id = ?",
+            Number(dirty?.dirty ?? 0) === 1 ? "pending" : "synced",
             item.entityId,
           );
         }
         await db.runAsync("DELETE FROM sync_queue WHERE id = ?", item.id);
-        continue;
       }
-      if (item.operation === "upsert") {
-        await db.runAsync("UPDATE notes SET sync_state = 'synced' WHERE id = ?", item.entityId);
-        // The server now holds the source this device sent: it no longer has to
-        // ride on the next upsert. A note with no source is unaffected.
-        if (status === "accepted") {
-          await db.runAsync(
-            "UPDATE notes SET source_dirty = 0 WHERE id = ? AND source_dirty = 1",
-            item.entityId,
-          );
-        }
-      }
-      await db.runAsync("DELETE FROM sync_queue WHERE id = ?", item.id);
-    }
-  });
+    });
 
-  // Conflict copies are newer than what we sent; apply them after the queue
-  // rows for accepted changes are gone so the pull guard below lets them in.
-  for (const result of results.values()) {
-    if (result.status === "conflict" && result.note) {
-      await db.runAsync("UPDATE notes SET sync_state = 'synced' WHERE id = ?", result.note.id);
-      await upsertSyncedNote(db, result.note);
+    // Conflict copies are newer than what we sent; apply them after the queue
+    // rows for accepted changes are gone so the pull guard below lets them in.
+    for (const result of results.values()) {
+      if (result.status === "conflict" && result.note) {
+        await db.runAsync("UPDATE notes SET sync_state = 'synced' WHERE id = ?", result.note.id);
+        await upsertSyncedNote(db, result.note);
+      }
     }
+    for (const note of response.notes) await upsertSyncedNote(db, note);
+    synced = batch.length;
   }
-  for (const note of response.notes) await upsertSyncedNote(db, note);
-  return batch.length;
+
+  // Source text travels on its own route after the metadata upsert, never on
+  // the 100 kB /notes/sync payload. This also runs when the queue is empty, so
+  // a source PUT that failed last time is retried on the next drain.
+  await pushDirtySources(db, token);
+  return synced;
+}
+
+/**
+ * Send queued source edits through PUT /notes/:id/source.
+ *
+ * The local row already has the note id, so the metadata upsert above has
+ * created it on the server. `source_dirty` is cleared only for the exact text
+ * the server accepted; an edit made while the request was in flight stays
+ * dirty for the next pass, and a failure leaves it dirty so nothing is lost.
+ */
+async function pushDirtySources(db: SQLiteDatabase, token: string) {
+  const dirty = await db.getAllAsync<{ id: string; source_text: string }>(
+    "SELECT id, source_text FROM notes WHERE source_dirty = 1 AND source_text IS NOT NULL ORDER BY updated_at ASC LIMIT 20",
+  );
+  for (const row of dirty) {
+    if (await isNoteTombstoned(db, row.id)) {
+      await db.runAsync("UPDATE notes SET source_dirty = 0 WHERE id = ?", row.id);
+      continue;
+    }
+    try {
+      await notesApi.putSource(token, row.id, {
+        text: row.source_text,
+        provider: "reviewed_server",
+      });
+    } catch {
+      // Leave it dirty: the next drain retries. One failed source must not
+      // block the rest of the queue.
+      continue;
+    }
+    await db.runAsync(
+      `UPDATE notes SET source_dirty = 0,
+         sync_state = CASE
+           WHEN EXISTS (
+             SELECT 1 FROM sync_queue WHERE entity = 'note' AND entity_id = notes.id
+           ) THEN 'pending'
+           ELSE 'synced'
+         END
+       WHERE id = ? AND source_dirty = 1 AND source_text = ?`,
+      row.id,
+      row.source_text,
+    );
+  }
 }
 
 /**

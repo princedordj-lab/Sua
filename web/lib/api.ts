@@ -231,6 +231,13 @@ export const notesApi = {
       method: "PUT",
       body: input,
     }),
+  // Accept the server's own extraction unchanged, without sending the text
+  // back up. Used when the student reviews a server-extracted document and
+  // leaves it as Sua read it.
+  approveSource: (token: string, noteId: string) =>
+    apiRequest<NoteSource>(token, `/notes/${noteId}/source/approve`, {
+      method: "POST",
+    }),
 };
 
 export const uploadsApi = {

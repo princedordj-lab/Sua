@@ -39,9 +39,10 @@ import type { GenerationKind, NoteSource } from "../../../lib/types";
  *  - the field is a `TextInput`, not the rich editor. Page markers (`## p. 12`),
  *    pipe tables and spacing have to survive byte for byte, or the pipeline
  *    reads a different document than the one that was approved.
- *  - saving goes through the normal note sync queue (`source_text` +
- *    `source_dirty`). There is no side channel, so an edit made on a bus with
- *    no signal is pushed by the regular drain — and the drain pushes the note
+ *  - saving writes the text locally (`source_text` + `source_dirty`) and the
+ *    regular drain sends it through PUT /notes/:id/source after the note
+ *    metadata is synced. It never rides on the 100 kB /notes/sync payload, so
+ *    a large document cannot fail with 413 — and the drain pushes the source
  *    before it submits the job, so a rebuild can never run against stale text.
  */
 
@@ -49,6 +50,8 @@ import type { GenerationKind, NoteSource } from "../../../lib/types";
 const MIN_SOURCE_CHARS = 40;
 /** `notePipeline.approvedSourceMaxChars`. */
 const MAX_SOURCE_CHARS = 400_000;
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function rebuildKindFor(note: Note | null): GenerationKind {
   if (note?.noteKind === "reference") return "course_reference";
@@ -71,6 +74,9 @@ export default function SourceEditor() {
   // between this and `text` is the unsaved edit.
   const [saved, setSaved] = useState("");
   const [sourceState, setSourceState] = useState<NoteSource["state"] | null>(null);
+  const [large, setLarge] = useState<{ chars: number; pages: number; maxChars: number } | null>(
+    null,
+  );
   const [loading, setLoading] = useState(true);
   const [unreachable, setUnreachable] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -108,12 +114,42 @@ export default function SourceEditor() {
       return;
     }
     try {
-      const source = await notesApi.source(token, id);
+      // Poll stats only: waiting on extraction must never download the whole
+      // document just to find out it is still running.
+      let source = await notesApi.source(token, id, { statsOnly: true });
+      let delay = 1500;
+      for (let attempt = 0; source.state === "pending" && attempt < 40; attempt += 1) {
+        if (!aliveRef.current) return;
+        setSourceState("pending");
+        await wait(delay);
+        if (!aliveRef.current) return;
+        source = await notesApi.source(token, id, { statsOnly: true });
+        delay = Math.min(5000, Math.round(delay * 1.25));
+      }
       if (!aliveRef.current) return;
       setUnreachable(false);
       setSourceState(source.state);
       if (localWins) return;
-      const serverText = (source.text ?? "").trim();
+
+      const maxChars = source.maxChars || MAX_SOURCE_CHARS;
+      if (source.chars > maxChars) {
+        // Too long to edit on the phone: do not download the text. The screen
+        // offers generation straight from the extracted pages instead.
+        setLarge({ chars: source.chars, pages: source.pages, maxChars });
+        return;
+      }
+      setLarge(null);
+      if (source.state !== "ready" && source.state !== "approved") return;
+      const full = await notesApi.source(token, id);
+      if (!aliveRef.current) return;
+      setSourceState(full.state);
+      const serverText = (full.text ?? "").trim();
+      if (serverText.length > maxChars) {
+        // Page markers can push the transcript slightly over the aggregate
+        // stats count; treat it as large instead of rendering an edit box.
+        setLarge({ chars: serverText.length, pages: full.pages, maxChars });
+        return;
+      }
       if (serverText) {
         setText(serverText);
         setSaved(serverText);
@@ -226,6 +262,30 @@ export default function SourceEditor() {
     }
   };
 
+  const generateFromFile = async () => {
+    if (!note || busy || !large) return;
+    setRebuilding(true);
+    setMessage(null);
+    try {
+      // No local source text is sent: the server pipeline reads its own
+      // extracted pages directly.
+      await enqueueGeneration(db, note.id, rebuildKindFor(note), true, { fromSource: true });
+      void drainGenerationQueue({ db, getAuthToken }).catch(() => {});
+      if (!aliveRef.current) return;
+      if (router.canGoBack()) {
+        router.back();
+      } else {
+        router.replace({ pathname: "/(app)/note/[id]", params: { id: note.id } });
+      }
+    } catch {
+      if (aliveRef.current) {
+        setMessage("Couldn’t start generation. Try again in a moment.");
+      }
+    } finally {
+      if (aliveRef.current) setRebuilding(false);
+    }
+  };
+
   const stateNote =
     sourceState === "pending"
       ? "Sua is still reading this file. The text below is what it has so far — it may grow."
@@ -293,6 +353,50 @@ export default function SourceEditor() {
             <View className="mt-8 items-center">
               <ActivityIndicator color={colors.brand.DEFAULT} />
             </View>
+          ) : large ? (
+            <>
+              <View className="mt-3 rounded-card bg-surface p-4 shadow-card">
+                <Text className="text-body font-sans-bold text-ink">Large document ready</Text>
+                <Text className="mt-2 text-small leading-5 text-ink-soft">
+                  {large.pages > 1 ? `${large.pages} pages · ` : ""}
+                  {large.chars.toLocaleString()} characters
+                </Text>
+                <Text className="mt-2 text-small leading-5 text-ink-soft">
+                  This file is too long to edit on the phone. Sua can still build your note
+                  directly from the pages it extracted.
+                </Text>
+              </View>
+
+              {message ? (
+                <Text className="mt-2 text-small leading-5 text-ink-soft">{message}</Text>
+              ) : null}
+
+              <Pressable
+                onPress={() => void generateFromFile()}
+                disabled={busy}
+                accessibilityRole="button"
+                accessibilityState={{ disabled: busy }}
+                // Static utilities only: opacity is the one toggle NativeWind
+                // can safely add/remove after first render.
+                className={`mt-4 min-h-14 flex-row items-center justify-center gap-2 rounded-btn bg-gold shadow-gold active:opacity-80 ${
+                  busy ? "opacity-60" : ""
+                }`}
+              >
+                <RefreshCw size={18} color={pv.ink.DEFAULT} />
+                <Text className="text-body font-sans-extrabold text-ink">
+                  {rebuilding
+                    ? "Generating…"
+                    : note?.noteKind === "reference"
+                      ? "Build reference from file"
+                      : "Generate study set from file"}
+                </Text>
+              </Pressable>
+
+              <Text className="mt-3 text-center text-caption leading-5 text-ink-faint">
+                Sua reads the extracted pages on its servers; the text is not downloaded to your
+                phone.
+              </Text>
+            </>
           ) : (
             <>
               <View className="mt-3 flex-row items-center justify-between">

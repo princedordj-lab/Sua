@@ -1,25 +1,31 @@
 /**
  * Bounds for the browser-side extractor (Create → Upload → review).
  *
- * Two ceilings, deliberately different, and both stated here rather than
+ * Three ceilings, deliberately different, and all stated here rather than
  * scattered through the components:
  *
  * - `MAX_UPLOAD_BYTES` (25 MB) is the server's rule and the only limit that
  *   matters to an upload. It is imported, not re-declared, so the two can never
  *   drift.
- * - `LOCAL_EXTRACTION_MAX_BYTES` / `LOCAL_EXTRACTION_MAX_PAGES` bound what we
- *   are willing to parse on the student's device. Parsing is synchronous-ish
- *   work on a mid-range Android browser on a metered connection; a 25 MB file
- *   that passes the server rule can still freeze the tab. Above these limits
- *   the file takes the upload path, which is chunked and resumable and has no
- *   such cost on the device.
+ * - `LOCAL_EXTRACTION_MAX_BYTES` / `LOCAL_EXTRACTION_MAX_PAGES` /
+ *   `LOCAL_REVIEW_MAX_CHARS` bound what we are willing to parse and review on
+ *   the student's device. Parsing is synchronous-ish work on a mid-range
+ *   Android browser on a metered connection, and the reviewed text has to fit
+ *   in a textarea and a JSON request; above these limits the file takes the
+ *   upload path, which is chunked and resumable and has no such cost on the
+ *   device. Large documents are never extracted in the browser.
+ * - `APPROVED_SOURCE_MAX_CHARS` is the server's own review ceiling (mirrors
+ *   `notePipeline.approvedSourceMaxChars`). A server-extracted document up to
+ *   this size can still be reviewed and edited; above it the student generates
+ *   straight from the extracted chunks without downloading the text.
  */
 import { MAX_UPLOAD_BYTES } from "../uploads";
 
 export { MAX_UPLOAD_BYTES };
 
-export const LOCAL_EXTRACTION_MAX_BYTES = 15 * 1024 * 1024;
-export const LOCAL_EXTRACTION_MAX_PAGES = 400;
+export const LOCAL_EXTRACTION_MAX_BYTES = 8 * 1024 * 1024;
+export const LOCAL_EXTRACTION_MAX_PAGES = 100;
+export const LOCAL_REVIEW_MAX_CHARS = 80_000;
 
 /** Mirrors `notePipeline.minSourceChars` (backend/config/ai-pipeline.js). */
 export const MIN_SOURCE_CHARS = 40;

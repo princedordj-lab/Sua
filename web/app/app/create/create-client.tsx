@@ -50,6 +50,7 @@ import {
   type EditorFormatting,
   type RichEditorHandle,
 } from "@/components/rich-editor";
+import { ApiError } from "@/lib/api";
 import { useApi } from "@/lib/use-api";
 import { useResource } from "@/lib/use-resource";
 import { usePrefs } from "@/lib/prefs";
@@ -68,7 +69,7 @@ import {
   uploadFile,
   validateFile,
 } from "@/lib/uploads";
-import type { NoteSourceProvider, ServerNote } from "@/lib/types";
+import type { NoteSource, NoteSourceProvider, ServerNote } from "@/lib/types";
 
 type Mode = "type" | "upload" | "record";
 
@@ -606,10 +607,24 @@ function TypedEditor({
 type ReviewState = {
   noteId: string | null;
   text: string;
+  /** The text as Sua produced it; unchanged means a body-less approval is enough. */
+  originalText: string;
   provider: NoteSourceProvider;
   warnings: string[];
   pages: number;
   origin: "browser" | "server";
+  maxChars: number;
+};
+
+/**
+ * A server-extracted document above the review ceiling. Its text is never
+ * downloaded or edited in the browser: generation runs straight from the
+ * extracted chunk rows.
+ */
+type LargeSource = {
+  noteId: string;
+  pages: number;
+  chars: number;
   maxChars: number;
 };
 
@@ -643,6 +658,7 @@ function UploadPanel({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [review, setReview] = useState<ReviewState | null>(null);
+  const [large, setLarge] = useState<LargeSource | null>(null);
 
   const busy = stage === "working" || stage === "starting";
 
@@ -656,6 +672,7 @@ function UploadPanel({
   function reset() {
     setFile(null);
     setReview(null);
+    setLarge(null);
     setPercent(0);
     setPhase("");
     setNotice(null);
@@ -681,13 +698,16 @@ function UploadPanel({
    * a while; the poll backs off instead of hammering the API, and it is bounded
    * so a stuck row ends in a sentence rather than a spinner forever. A parked
    * provider parse reports `pending` too, which is why the wait is generous.
+   *
+   * The poll is stats-only (`?assets=0`): it never downloads the document, so a
+   * large file is not shipped to the browser just to learn it is still running.
    */
-  async function waitForSourceText(noteId: string): Promise<string> {
+  async function waitForSourceReady(noteId: string): Promise<NoteSource> {
     let delay = 1200;
     for (let attempt = 0; attempt < 90; attempt += 1) {
       if (!aliveRef.current) throw new Error("cancelled");
-      const source = await api.notes.source(noteId);
-      if (source.state === "ready" || source.state === "approved") return source.text;
+      const source = await api.notes.source(noteId, { statsOnly: true });
+      if (source.state === "ready" || source.state === "approved") return source;
       if (source.state === "failed") {
         throw new Error(
           "Sua could not read this file. Try a clearer copy, or a different format.",
@@ -729,6 +749,7 @@ function UploadPanel({
         setReview({
           noteId: null,
           text: result.extraction.text,
+          originalText: result.extraction.text,
           provider: reviewProviderFor(format),
           warnings: result.extraction.warnings,
           pages: result.extraction.pageCount,
@@ -781,17 +802,36 @@ function UploadPanel({
 
       setPercent(0);
       setPhase("Reading your file on Sua's servers…");
-      const text = await waitForSourceText(noteId);
+      const stats = await waitForSourceReady(noteId);
+      if (!aliveRef.current) return;
+      const maxChars = stats.maxChars || APPROVED_SOURCE_MAX_CHARS;
+      // Above the review ceiling the text is never downloaded: the student
+      // generates straight from the extracted chunks.
+      if (stats.chars > maxChars) {
+        setPhase("");
+        setLarge({ noteId, pages: stats.pages, chars: stats.chars, maxChars });
+        setStage("review");
+        return;
+      }
+      const full = await api.notes.source(noteId);
       if (!aliveRef.current) return;
       setPhase("");
+      if (full.text.length > maxChars) {
+        // The transcript's page markers can push it a little over the
+        // aggregate character count; treat it as large too.
+        setLarge({ noteId, pages: full.pages, chars: full.text.length, maxChars });
+        setStage("review");
+        return;
+      }
       setReview({
         noteId,
-        text,
+        text: full.text,
+        originalText: full.text,
         provider: "reviewed_server",
         warnings: [],
-        pages: 0,
+        pages: full.pages,
         origin: "server",
-        maxChars: APPROVED_SOURCE_MAX_CHARS,
+        maxChars: full.maxChars || maxChars,
       });
       setStage("review");
     } catch (cause) {
@@ -828,12 +868,29 @@ function UploadPanel({
       : "Study note";
     const noteKind = reference ? "reference" : "note";
     const generationKind = reference ? "course_reference" : "lecture_note";
+    const edited = review.text !== review.originalText;
 
     try {
       let noteId = review.noteId;
       if (noteId) {
-        await api.notes.putSource(noteId, { text, provider: review.provider });
+        // Server-extracted document: the note and its chunks already exist.
+        // An unchanged review is approved server-side without shipping the
+        // text back; an edited one goes through the 2 MB source route.
+        try {
+          if (edited) {
+            await api.notes.putSource(noteId, { text, provider: review.provider });
+          } else {
+            await api.notes.approveSource(noteId);
+          }
+        } catch (cause) {
+          // The text is too large to send as JSON: generate from the server's
+          // own extracted chunks instead.
+          if (!(cause instanceof ApiError && cause.status === 413)) throw cause;
+        }
       } else {
+        // Browser-extracted document: create the note metadata first (no
+        // source text in the sync payload), then send the text through the
+        // source route that has its own 2 MB parser.
         noteId = crypto.randomUUID();
         await api.notes.sync([
           {
@@ -844,17 +901,53 @@ function UploadPanel({
             body: "",
             sourceType: kind === "audio" ? "audio" : "file",
             noteKind,
-            sourceText: text,
-            sourceProvider: reviewProviderFor(format),
             updatedAt: new Date().toISOString(),
           },
         ]);
         onCourseUsed();
+        try {
+          await api.notes.putSource(noteId, { text, provider: review.provider });
+        } catch (cause) {
+          if (!(cause instanceof ApiError && cause.status === 413) || !file) throw cause;
+          // Safety net: the text is too large to send as JSON. Upload the
+          // original file so the server extracts it, then generate from that.
+          setPhase("Uploading your file to Sua…");
+          await uploadFile(api, file, {
+            format,
+            kind,
+            noteId,
+            task: "none",
+            fileName: file.name,
+            onProgress: setPercent,
+          });
+          setPercent(0);
+          setPhase("Reading your file on Sua's servers…");
+          await waitForSourceReady(noteId);
+          if (!aliveRef.current) return;
+          setPhase("");
+        }
       }
       // `fromSource` is the whole point: whatever was generated from the old
       // text is stale, so every material is redone from the approved source.
       await api.jobs.enqueue(noteId, generationKind, { fromSource: true });
       router.push(`/app/jobs/${noteId}`);
+    } catch (cause) {
+      if (!aliveRef.current) return;
+      setError(cause instanceof Error ? cause.message : "Could not start generation.");
+      setStage("review");
+    }
+  }
+
+  async function generateLarge() {
+    if (!large || stage === "starting") return;
+    setStage("starting");
+    setError(null);
+    const generationKind = reference ? "course_reference" : "lecture_note";
+    try {
+      // No source text is sent: the pipeline reads the server's extracted
+      // chunk rows directly.
+      await api.jobs.enqueue(large.noteId, generationKind, { fromSource: true });
+      router.push(`/app/jobs/${large.noteId}`);
     } catch (cause) {
       if (!aliveRef.current) return;
       setError(cause instanceof Error ? cause.message : "Could not start generation.");
@@ -933,6 +1026,45 @@ function UploadPanel({
             Sua only reads what is in this box. Your file itself is not used again.
           </p>
         </Card>
+      ) : large ? (
+        <Card className="source-review" as="section">
+          <div className="source-review-head">
+            <div>
+              <h2>Large document ready</h2>
+              <p>
+                Sua read your file on its servers. It is too long to edit on screen, so
+                Sua builds your note straight from the extracted pages.
+              </p>
+            </div>
+            <Chip tone="info">Read by Sua</Chip>
+          </div>
+
+          <div className="source-review-meta">
+            <span>
+              {large.pages > 1 ? `${large.pages} pages · ` : ""}
+              {large.chars.toLocaleString()} characters
+            </span>
+            <span>Too long to edit here</span>
+          </div>
+
+          <div className="source-review-actions">
+            <Button variant="ghost" onClick={reset} disabled={stage === "starting"}>
+              Choose another file
+            </Button>
+            <Button
+              busy={stage === "starting"}
+              disabled={large.chars < MIN_SOURCE_CHARS}
+              onClick={() => void generateLarge()}
+            >
+              <Sparkles size={16} />
+              {reference ? "Build reference sheet" : "Generate study set"}
+            </Button>
+          </div>
+          <p className="create-footnote">
+            To change the text first, upload a shorter file or split the document into
+            chapters.
+          </p>
+        </Card>
       ) : (
         <Card
           className={`dropzone ${dragging ? "is-dragging" : ""} ${file ? "has-file" : ""}`}
@@ -955,7 +1087,9 @@ function UploadPanel({
                 <strong>{file.name}</strong>
                 <p>
                   {formatBytes(file.size)} ·{" "}
-                  {canReviewLocally(file) ? "Sua reads this here for you to check" : "ready to upload"}
+                  {canReviewLocally(file)
+                    ? "Sua reads this here for you to check"
+                    : "Sua reads this on its servers"}
                 </p>
               </div>
               <button
@@ -1002,10 +1136,10 @@ function UploadPanel({
         </Card>
       )}
 
-      {notice && !review ? <Alert title="Sua will read this one">{notice}</Alert> : null}
+      {notice && !review && !large ? <Alert title="Sua will read this one">{notice}</Alert> : null}
       {error ? <Alert title="Could not use that file">{error}</Alert> : null}
 
-      {busy && !review ? (
+      {busy && !review && !large ? (
         <Card className="upload-progress">
           <div className="upload-progress-head">
             <span>{phase}</span>
@@ -1016,7 +1150,7 @@ function UploadPanel({
         </Card>
       ) : null}
 
-      {review ? null : (
+      {review || large ? null : (
         <Card className="upload-options">
           <Toggle
             label="Use as a course reference sheet"
@@ -1026,7 +1160,7 @@ function UploadPanel({
           />
           <div className="upload-actions">
             <Button busy={busy} disabled={!file} onClick={() => void start()} icon={<CloudUpload size={17} />}>
-              {file && canReviewLocally(file) ? "Read and check the text" : "Upload and summarise"}
+              {file && canReviewLocally(file) ? "Read and check the text" : "Upload and continue"}
             </Button>
             <span>Uploads are private to your account.</span>
           </div>

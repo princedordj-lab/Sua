@@ -16,7 +16,7 @@
  * in a way that only fails in production.
  */
 
-import { APPROVED_SOURCE_MAX_CHARS, LOCAL_EXTRACTION_MAX_PAGES, SPARSE_PAGE_CHARS } from "./limits";
+import { LOCAL_EXTRACTION_MAX_PAGES, LOCAL_REVIEW_MAX_CHARS, SPARSE_PAGE_CHARS } from "./limits";
 import { isSparsePage, normalizeExtractedText, pageMarker } from "./normalize";
 import type { ExtractionResult, ExtractedSegment } from "./types";
 
@@ -218,7 +218,7 @@ export async function extractPdf(file: File): Promise<ExtractionResult> {
       }
 
       const chars = segments.reduce((sum, segment) => sum + segment.text.length, 0);
-      if (chars > APPROVED_SOURCE_MAX_CHARS) {
+      if (chars > LOCAL_REVIEW_MAX_CHARS) {
         return {
           status: "needs-server",
           reason: "too-large",
