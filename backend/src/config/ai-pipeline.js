@@ -238,8 +238,10 @@ export const notePipeline = {
   maxUnsupportedNumbers: int("MAX_UNSUPPORTED_NUMBERS", 3),
   // One-page reference length.
   referenceMaxWords: int("REFERENCE_MAX_WORDS", 700),
-  // Parallel cheap-model digest calls.
-  digestConcurrency: int("DIGEST_CONCURRENCY", 3),
+  // Parallel cheap-model digest calls. Keep this at or below the provider's
+  // account-wide concurrency cap (xkiro's free Qwen plan allows 2 running
+  // requests); 3 guaranteed a self-inflicted 429 on every multi-chunk source.
+  digestConcurrency: int("DIGEST_CONCURRENCY", 2),
   // A line repeated on more than this share of pages is a running header.
   headerFooterPageRatio: ratio("HEADER_FOOTER_PAGE_RATIO", 0.6),
   // Recordings may be run through a cheap "remove filler only" pass. Set

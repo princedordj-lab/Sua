@@ -898,17 +898,33 @@ async function digestChunk(chunk, context, deps) {
 }
 
 // Small worker pool: keeps digest calls parallel without hammering the provider.
+// As soon as any worker fails (rate limits included), no new item is handed out
+// — in-flight calls are allowed to settle before the first error is rethrown,
+// instead of leaving orphan requests running against an already-throttled
+// provider.
 async function mapWithLimit(items, limit, worker) {
   const results = new Array(items.length);
   let cursor = 0;
-  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (cursor < items.length) {
-      const index = cursor;
-      cursor += 1;
-      results[index] = await worker(items[index], index);
-    }
-  });
-  await Promise.all(runners);
+  let stopped = false;
+  let failure = null;
+  const runners = Array.from(
+    { length: Math.min(Math.max(1, limit), items.length) },
+    async () => {
+      while (!stopped && cursor < items.length) {
+        const index = cursor;
+        cursor += 1;
+        try {
+          results[index] = await worker(items[index], index);
+        } catch (error) {
+          stopped = true;
+          if (!failure) failure = error;
+          return;
+        }
+      }
+    },
+  );
+  await Promise.allSettled(runners);
+  if (failure) throw failure;
   return results;
 }
 

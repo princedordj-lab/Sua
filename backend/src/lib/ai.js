@@ -592,11 +592,84 @@ function billableCostUsd(data) {
   return null;
 }
 
+// One shared xkiro account has a hard concurrency cap (2 parallel Qwen
+// requests on the current plan). Every real chat call in this process queues
+// through one gate sized by XKIRO_MAX_CONCURRENCY so digest pools, long-doc map,
+// section writers and concurrent jobs cannot multiply that cap between them.
+const XKIRO_DEFAULT_CONCURRENCY = 2;
+const RATE_LIMIT_MAX_ATTEMPTS = 3;
+const RATE_LIMIT_MAX_WAIT_MS = 10_000;
+const RATE_LIMIT_MIN_CALL_WINDOW_MS = 5_000;
+
+export function xkiroMaxConcurrency() {
+  const value = Number(process.env.XKIRO_MAX_CONCURRENCY);
+  return Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : XKIRO_DEFAULT_CONCURRENCY;
+}
+
+let activeXkiroCalls = 0;
+const xkiroSlotWaiters = [];
+
+function releaseXkiroSlot() {
+  const next = xkiroSlotWaiters.shift();
+  if (next) {
+    clearTimeout(next.timer);
+    next.resolve();
+  } else {
+    activeXkiroCalls = Math.max(0, activeXkiroCalls - 1);
+  }
+}
+
+async function acquireXkiroSlot(waitMs) {
+  if (activeXkiroCalls < xkiroMaxConcurrency()) {
+    activeXkiroCalls += 1;
+    return releaseXkiroSlot;
+  }
+  await new Promise((resolve, reject) => {
+    const waiter = { resolve, timer: null };
+    waiter.timer = setTimeout(() => {
+      const index = xkiroSlotWaiters.indexOf(waiter);
+      if (index >= 0) xkiroSlotWaiters.splice(index, 1);
+      reject(
+        new AiError("timeout", "timed out waiting for an AI concurrency slot", {
+          retryable: true,
+        }),
+      );
+    }, Math.max(1, waitMs));
+    waiter.resolve = () => {
+      clearTimeout(waiter.timer);
+      resolve();
+    };
+    xkiroSlotWaiters.push(waiter);
+  });
+  return releaseXkiroSlot;
+}
+
+/** Wait before retrying a short 429: honour Retry-After, else exponential backoff. */
+export function rateLimitRetryDelay({ attempt = 1, retryAfterMs = null, random = Math.random } = {}) {
+  const value = Number(retryAfterMs);
+  const known = retryAfterMs != null && Number.isFinite(value) && value >= 0;
+  const base = known
+    ? Math.round(value)
+    : Math.min(4_000, 1_000 * 2 ** Math.max(0, attempt - 1));
+  if (base <= 0) return 0;
+  const jitter = Math.min(500, Math.round(base * 0.2 * Math.min(1, Math.max(0, random()))));
+  return base + jitter;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+
 /**
  * One chat completion through xkiro (OpenAI-compatible). Returns the message
  * text plus usage. `json: true` asks for a JSON object response; providers that
  * reject `response_format` are retried once without it, because every caller
  * still parses the text defensively.
+ *
+ * A 429 caused by the account-wide concurrency cap carries a short Retry-After;
+ * that one is waited out and retried a bounded number of times inside the
+ * call's own time budget. Longer rate limits (a daily quota) still throw so the
+ * job can park with its Retry-After.
  */
 // Test seam: harnesses and tests can substitute a deterministic handler for
 // every model call — offline, free, repeatable. Production never sets it.
@@ -646,86 +719,125 @@ export async function chatCompletion({
     ...(withJsonMode ? { response_format: { type: "json_object" } } : {}),
   });
 
-  const send = async (withJsonMode) => {
-    const remaining = Math.max(5_000, budgetMs - (Date.now() - startedAt));
+  const sendAttempt = async (withJsonMode) => {
+    const remainingBudget = budgetMs - (Date.now() - startedAt);
+    if (remainingBudget <= 0) {
+      throw new AiError("timeout", `provider request budget exhausted after ${budgetMs}ms`, {
+        retryable: true,
+      });
+    }
+    const release = await acquireXkiroSlot(remainingBudget);
+    const remaining = Math.max(5_000, remainingBudget);
     const { signal, done } = withTimeout(remaining);
     try {
-      const response = await fetch(`${XKIRO_BASE_URL}/chat/completions`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${process.env.XKIRO_API_KEY}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(request(withJsonMode)),
-        signal,
-      });
-      return { response, done };
-    } catch (error) {
-      done();
-      if (error?.name === "AbortError" || error?.name === "TimeoutError") {
-        throw new AiError("timeout", `provider timed out after ${remaining}ms`, {
-          retryable: true,
+      let response;
+      try {
+        response = await fetch(`${XKIRO_BASE_URL}/chat/completions`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${process.env.XKIRO_API_KEY}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(request(withJsonMode)),
+          signal,
         });
+      } catch (error) {
+        if (error?.name === "AbortError" || error?.name === "TimeoutError") {
+          throw new AiError("timeout", `provider timed out after ${remaining}ms`, {
+            retryable: true,
+          });
+        }
+        throw new AiError("transient", "provider request failed", { retryable: true });
       }
-      throw new AiError("transient", "provider request failed", { retryable: true });
+      let payload;
+      try {
+        payload = await response.text();
+      } catch (error) {
+        if (error?.name === "AbortError" || error?.name === "TimeoutError") {
+          throw new AiError("timeout", `provider timed out after ${remaining}ms`, {
+            retryable: true,
+          });
+        }
+        throw new AiError("transient", "provider response failed", { retryable: true });
+      }
+      return { response, payload };
+    } finally {
+      done();
+      release();
     }
   };
 
-  let { response, done } = await send(json);
-  let payload = await response.text();
-  if (
-    json &&
-    !response.ok &&
-    response.status === 400 &&
-    /response_format|json[_ ]?mode|unsupported/i.test(payload)
-  ) {
-    // Not every served model supports forced JSON; the prompt already asks for
-    // a single JSON object, and callers validate/repair what comes back.
-    done();
-    ({ response, done } = await send(false));
-    payload = await response.text();
+  let response;
+  let payload;
+  for (let attempt = 1; ; attempt += 1) {
+    const result = await sendAttempt(json);
+    response = result.response;
+    payload = result.payload;
+    if (
+      json &&
+      !response.ok &&
+      response.status === 400 &&
+      /response_format|json[_ ]?mode|unsupported/i.test(payload)
+    ) {
+      // Not every served model supports forced JSON; the prompt already asks for
+      // a single JSON object, and callers validate/repair what comes back.
+      const fallback = await sendAttempt(false);
+      response = fallback.response;
+      payload = fallback.payload;
+    }
+    if (response.ok) break;
+
+    const [kind, retryable] = classifyStatus(response.status);
+    const retryAfterMs = parseRetryAfter(response.headers?.get?.("retry-after"));
+    const error = new AiError(
+      kind,
+      `Xkiro call failed (${response.status}): ${payload.slice(0, 300)}`,
+      { status: response.status, retryAfterMs, retryable },
+    );
+    if (response.status === 429 && attempt < RATE_LIMIT_MAX_ATTEMPTS) {
+      const waitMs = rateLimitRetryDelay({ attempt, retryAfterMs });
+      const remainingAfter = budgetMs - (Date.now() - startedAt);
+      if (
+        waitMs <= RATE_LIMIT_MAX_WAIT_MS &&
+        remainingAfter - waitMs >= RATE_LIMIT_MIN_CALL_WINDOW_MS
+      ) {
+        console.warn(
+          `[ai] status=429 retry=${attempt}/${RATE_LIMIT_MAX_ATTEMPTS} waitMs=${waitMs} model=${model}`,
+        );
+        await sleep(waitMs);
+        continue;
+      }
+    }
+    console.warn(
+      `[ai] status=${response.status} kind=${kind} ms=${Date.now() - startedAt} model=${model}`,
+    );
+    throw error;
   }
+
+  let data;
   try {
-    if (!response.ok) {
-      const [kind, retryable] = classifyStatus(response.status);
-      const retryAfterMs = parseRetryAfter(response.headers?.get?.("retry-after"));
-      const error = new AiError(
-        kind,
-        `Xkiro call failed (${response.status}): ${payload.slice(0, 300)}`,
-        { status: response.status, retryAfterMs, retryable },
-      );
-      console.warn(
-        `[ai] status=${response.status} kind=${kind} ms=${Date.now() - startedAt} model=${model}`,
-      );
-      throw error;
-    }
-    let data;
-    try {
-      data = JSON.parse(payload);
-    } catch {
-      throw new AiError("invalid_output", "Xkiro returned an unreadable response");
-    }
-    const message = data?.choices?.[0]?.message?.content ?? "";
-    if (!String(message).trim()) {
-      throw new AiError("invalid_output", "Model returned an empty response");
-    }
-    const usage = data?.usage ?? {};
-    const cost = billableCostUsd(data);
-    const durationMs = Date.now() - startedAt;
-    if (durationMs > 15_000) {
-      console.log(`[ai] slow step model=${model} ms=${durationMs} tokens=${usage.completion_tokens ?? "?"}`);
-    }
-    return {
-      text: message,
-      model: data?.model ?? model,
-      promptTokens: usage.prompt_tokens ?? estimateTokens(system + user),
-      completionTokens: usage.completion_tokens ?? estimateTokens(message),
-      usdMicros: cost != null ? Math.round(cost * 1_000_000) : null,
-      durationMs,
-    };
-  } finally {
-    done();
+    data = JSON.parse(payload);
+  } catch {
+    throw new AiError("invalid_output", "Xkiro returned an unreadable response");
   }
+  const message = data?.choices?.[0]?.message?.content ?? "";
+  if (!String(message).trim()) {
+    throw new AiError("invalid_output", "Model returned an empty response");
+  }
+  const usage = data?.usage ?? {};
+  const cost = billableCostUsd(data);
+  const durationMs = Date.now() - startedAt;
+  if (durationMs > 15_000) {
+    console.log(`[ai] slow step model=${model} ms=${durationMs} tokens=${usage.completion_tokens ?? "?"}`);
+  }
+  return {
+    text: message,
+    model: data?.model ?? model,
+    promptTokens: usage.prompt_tokens ?? estimateTokens(system + user),
+    completionTokens: usage.completion_tokens ?? estimateTokens(message),
+    usdMicros: cost != null ? Math.round(cost * 1_000_000) : null,
+    durationMs,
+  };
 }
 
 // Bulk work should stay low-cost; the strong model is opt-in per call.
