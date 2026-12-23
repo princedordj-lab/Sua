@@ -63,6 +63,12 @@ export const longDoc = {
   // Reduce stage.
   reduceMaxChars: int("REDUCE_MAX_CHARS", 40_000),
   reduceGroupSize: int("REDUCE_GROUP_SIZE", 10),
+  // Independent outline sections can be reduced concurrently. Keep this
+  // aligned with the provider gate; each individual section remains
+  // hierarchical and sequential where later waves depend on earlier ones.
+  get reduceConcurrency() {
+    return int("REDUCE_CONCURRENCY", this.aiConcurrency);
+  },
   // A merge wave is capped by item count as well as by payload size, so one
   // request cannot grow with the document. Five digest-shaped items is the
   // sweet spot: the prompt stays well inside the cheap model's context and the

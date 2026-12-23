@@ -773,4 +773,40 @@ const headingsOf = (summary) => (summary?.topics ?? []).map((item) => item.headi
   console.log("✓ batch ids, wave caps, compaction and durable whole-key patches behave");
 }
 
+// ---------------------------------------------------------------------------
+// 11. Independent outline sections reduce concurrently within the configured
+//     provider bound, while the overview still waits for every section.
+// ---------------------------------------------------------------------------
+{
+  const store = makeStore();
+  setCheckpointStore(store);
+  const source = buildSource({
+    sections: [
+      { id: "s1", title: "One" },
+      { id: "s2", title: "Two" },
+      { id: "s3", title: "Three" },
+    ],
+    groupsPerSection: 2,
+  });
+  let active = 0;
+  let maxActive = 0;
+  let modelCalls = 0;
+  setAiMock(async ({ user }) => {
+    modelCalls += 1;
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    active -= 1;
+    return mergeMock(parseItems(user));
+  });
+  const { deps } = makeDeps();
+  const result = await callReduce({ id: "job-11", checkpoint: {} }, source, deps);
+  assert.equal(maxActive, 2, "independent sections use two provider slots");
+  assert.equal(modelCalls, 4, "three section summaries and one overview are generated");
+  assert.equal(result.summaryList.length, 3, "all section summaries are retained");
+  assert.equal(result.overview.topics.length, 6, "the overview includes every section topic");
+  setCheckpointStore(null);
+  console.log("✓ independent section reductions run concurrently and retain full coverage");
+}
+
 console.log("\nAll merge resume/checkpoint checks passed.");
