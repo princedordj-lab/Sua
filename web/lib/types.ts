@@ -148,6 +148,8 @@ export type NoteSourceProvider =
 export type NoteSource = {
   noteId: string;
   text: string;
+  /** Length of the source text, available even on a stats-only read. */
+  chars: number;
   approved: boolean;
   provider: NoteSourceProvider | null;
   editedAt: string | null;

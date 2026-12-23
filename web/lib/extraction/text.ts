@@ -8,7 +8,7 @@
  * to notice themselves.
  */
 
-import { APPROVED_SOURCE_MAX_CHARS } from "./limits";
+import { LOCAL_REVIEW_MAX_CHARS } from "./limits";
 import { normalizeExtractedText } from "./normalize";
 import type { ExtractionResult } from "./types";
 
@@ -93,7 +93,7 @@ export async function extractText(file: File, format: "txt" | "md"): Promise<Ext
         message: "This file is empty. Add some text first.",
       };
     }
-    if (text.length > APPROVED_SOURCE_MAX_CHARS) {
+    if (text.length > LOCAL_REVIEW_MAX_CHARS) {
       return {
         status: "needs-server",
         reason: "too-large",

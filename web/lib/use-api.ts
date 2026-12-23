@@ -65,6 +65,8 @@ export function useApi() {
           withToken((token) => notesApi.source(token, noteId, options)),
         putSource: (noteId: string, input: Parameters<typeof notesApi.putSource>[2]) =>
           withToken((token) => notesApi.putSource(token, noteId, input)),
+        approveSource: (noteId: string) =>
+          withToken((token) => notesApi.approveSource(token, noteId)),
       },
       uploads: {
         sign: (input: Parameters<typeof uploadsApi.sign>[1]) =>

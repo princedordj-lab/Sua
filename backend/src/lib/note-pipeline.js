@@ -180,6 +180,19 @@ export function approvedSourceSegments(value) {
   return [{ index: 1, label: null, text: input }];
 }
 
+/**
+ * Stored `SourceChunk` rows in the segment shape both the transcript builder
+ * and the single-pass source use. `label` falls back to the starting page, so
+ * a row extracted before labels were stored still carries a real page marker.
+ */
+export function chunkSegments(chunks) {
+  return (chunks ?? []).map((chunk) => ({
+    index: chunk.index,
+    label: chunk.label ?? (chunk.startPage ? `p. ${chunk.startPage}` : null),
+    text: chunk.text,
+  }));
+}
+
 /** Parse a previously persisted labelled transcript back into segments. */
 export function parseTranscript(value) {
   const input = String(value ?? "").trim();

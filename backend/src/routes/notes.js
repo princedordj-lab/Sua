@@ -11,8 +11,9 @@ import {
   triggerAssetExtraction,
 } from "../lib/processing/start.js";
 import { STALE_RUNNING_MS } from "../lib/extraction.js";
-import { approvedSourceSegments, buildTranscript } from "../lib/note-pipeline.js";
+import { approvedSourceSegments, buildTranscript, chunkSegments } from "../lib/note-pipeline.js";
 import { notePipeline } from "../config/ai-pipeline.js";
+import { Prisma } from "../generated/prisma/client.js";
 
 export const notesRouter = Router();
 
@@ -190,26 +191,27 @@ function sourceStateOf(note, chunkCount) {
   return "none";
 }
 
-function shapeSource(note, chunks) {
+function shapeSource(note, chunks, stats = {}) {
   const assets = sourceAssetsOf(note);
   const approved = String(note.sourceText ?? "").trim();
+  // Stats-only reads (`?assets=0`) skip the chunk rows entirely, so the state
+  // and size come from the aggregate the caller ran instead of an empty list.
   const segments = approved
     ? approvedSourceSegments(approved)
-    : chunks.map((chunk) => ({
-        index: chunk.index,
-        label: chunk.label ?? (chunk.startPage ? `p. ${chunk.startPage}` : null),
-        text: chunk.text,
-      }));
+    : chunkSegments(chunks);
+  const text = approved || buildTranscript(segments);
+  const chunkCount = stats.chunkCount ?? chunks.length;
   return {
     noteId: note.id,
     // Exactly what the next generation will read: `assembleSource` builds the
     // same transcript from the same pieces.
-    text: approved || buildTranscript(segments),
+    text,
+    chars: stats.chars ?? text.length,
     approved: Boolean(approved),
     provider: note.sourceProvider ?? null,
     editedAt: note.sourceEditedAt ?? null,
-    pages: segments.length,
-    state: sourceStateOf(note, chunks.length),
+    pages: approved ? segments.length : chunkCount,
+    state: sourceStateOf(note, chunkCount),
     truncated: assets.some((asset) => asset.truncated),
     pagesDone: assets.reduce((sum, asset) => sum + (asset.pagesDone ?? 0), 0),
     pagesTotal: assets.reduce((sum, asset) => sum + (asset.pagesTotal ?? 0), 0),
@@ -218,9 +220,12 @@ function shapeSource(note, chunks) {
   };
 }
 
-// `?assets=0` skips the chunk read for a client that only wants the state.
+// `?assets=0` answers state/size only: it never ships the text, and it does
+// not load the chunk rows into memory — the aggregate keeps a poll cheap for a
+// multi-hundred-page document.
 notesRouter.get("/:noteId/source", async (req, res) => {
   const identity = await identityFromRequest(req);
+  const statsOnly = req.query?.assets === "0";
   const loaded = await withUser(identity.clerkId, async (tx) => {
     const user = await requireUser(tx, identity);
     const note = await tx.note.findFirst({
@@ -234,23 +239,114 @@ notesRouter.get("/:noteId/source", async (req, res) => {
       },
     });
     if (!note) return null;
-    if (String(note.sourceText ?? "").trim()) return { note, chunks: [] };
+    if (String(note.sourceText ?? "").trim()) return { note, chunks: [], stats: {} };
     const assetIds = note.assets
       .filter((asset) => asset.status === "active")
       .map((asset) => asset.id);
-    const chunks = assetIds.length && req.query?.assets !== "0"
-      ? await tx.sourceChunk.findMany({
-          where: { assetId: { in: assetIds }, userId: user.id },
-          // Asset creation order first (one asset is the normal case), then the
-          // page index inside it, which is the order the file reads in.
-          orderBy: [{ assetId: "asc" }, { index: "asc" }],
-          select: { index: true, label: true, startPage: true, text: true },
-        })
-      : [];
-    return { note, chunks };
+    if (!assetIds.length) return { note, chunks: [], stats: { chunkCount: 0, chars: 0 } };
+    if (statsOnly) {
+      const [summary] = await tx.$queryRaw`
+        SELECT COUNT(*)::int AS "chunkCount",
+               COALESCE(SUM(char_length("text")), 0)::int AS "chars"
+        FROM "source_chunks"
+        WHERE "userId" = ${user.id} AND "assetId" IN (${Prisma.join(assetIds)})
+      `;
+      return {
+        note,
+        chunks: [],
+        stats: {
+          chunkCount: Number(summary?.chunkCount ?? 0),
+          chars: Number(summary?.chars ?? 0),
+        },
+      };
+    }
+    const chunks = await tx.sourceChunk.findMany({
+      where: { assetId: { in: assetIds }, userId: user.id },
+      // Asset creation order first (one asset is the normal case), then the
+      // page index inside it, which is the order the file reads in.
+      orderBy: [{ assetId: "asc" }, { index: "asc" }],
+      select: { index: true, label: true, startPage: true, text: true },
+    });
+    return { note, chunks, stats: {} };
   });
   if (!loaded) return res.status(404).json({ error: "Note not found" });
-  res.json(shapeSource(loaded.note, loaded.chunks));
+  res.json(shapeSource(loaded.note, loaded.chunks, loaded.stats));
+});
+
+// Approve the source as the server already extracted it, without shipping the
+// text back up. The client polls `?assets=0` until extraction is ready and can
+// accept it unchanged with this body-less call; the stored source is composed
+// from the ordered chunk rows (the exact transcript GET returns), so a large
+// document never rides through a JSON request at all. Idempotent: approving an
+// already-approved note returns the stored source untouched.
+notesRouter.post("/:noteId/source/approve", async (req, res) => {
+  const identity = await identityFromRequest(req);
+  const minChars = notePipeline.minSourceChars;
+  const maxChars = notePipeline.approvedSourceMaxChars;
+  const outcome = await withUser(identity.clerkId, async (tx) => {
+    const user = await requireUser(tx, identity);
+    const note = await tx.note.findFirst({
+      where: { id: req.params.noteId, userId: user.id },
+      select: {
+        id: true,
+        sourceText: true,
+        sourceEditedAt: true,
+        sourceProvider: true,
+        assets: { select: { id: true, status: true, extractState: true, truncated: true, pagesDone: true, pagesTotal: true } },
+      },
+    });
+    if (!note) return { status: 404, error: "Note not found" };
+    if (String(note.sourceText ?? "").trim()) {
+      return { status: 200, note };
+    }
+    const assetIds = note.assets
+      .filter((asset) => asset.status === "active")
+      .map((asset) => asset.id);
+    if (!assetIds.length) {
+      return { status: 400, error: "There is no extracted document to approve." };
+    }
+    const chunks = await tx.sourceChunk.findMany({
+      where: { assetId: { in: assetIds }, userId: user.id },
+      orderBy: [{ assetId: "asc" }, { index: "asc" }],
+      select: { index: true, label: true, startPage: true, text: true },
+    });
+    const transcript = buildTranscript(chunkSegments(chunks)).replace(/\r\n/g, "\n").trim();
+    if (!transcript) {
+      return { status: 400, error: "There is no extracted text to approve yet." };
+    }
+    if (transcript.length < minChars) {
+      return {
+        status: 400,
+        error: `Add at least ${minChars} characters before saving the source.`,
+      };
+    }
+    if (transcript.length > maxChars) {
+      return {
+        status: 413,
+        error: `That source is ${transcript.length.toLocaleString()} characters, over the ${maxChars.toLocaleString()} review limit — generate from the file instead.`,
+      };
+    }
+    const updated = await tx.note.update({
+      where: { id: note.id },
+      data: {
+        sourceText: transcript,
+        sourceEditedAt: new Date(),
+        sourceProvider: "reviewed_server",
+      },
+      select: {
+        id: true,
+        sourceText: true,
+        sourceEditedAt: true,
+        sourceProvider: true,
+        assets: { select: { id: true, status: true, extractState: true, truncated: true, pagesDone: true, pagesTotal: true } },
+      },
+    });
+    return { status: 200, note: updated };
+  });
+  if (outcome.status !== 200) {
+    return res.status(outcome.status).json({ error: outcome.error });
+  }
+  res.json(shapeSource(outcome.note, []));
 });
 
 // Approve (or re-approve) the source. Idempotent: the same text twice is the

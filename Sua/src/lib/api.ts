@@ -321,6 +321,13 @@ export const notesApi = {
       timeoutMs: 60_000,
       body: JSON.stringify(input),
     }),
+  // Accept the server's extraction unchanged without sending the text back up.
+  approveSource: (token: string, noteId: string) =>
+    apiRequest<NoteSource>(`/notes/${noteId}/source/approve`, {
+      method: "POST",
+      token,
+      timeoutMs: 60_000,
+    }),
 };
 
 export const uploadsApi = {

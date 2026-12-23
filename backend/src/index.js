@@ -257,9 +257,16 @@ app.use((err, req, res, _next) => {
     : "";
   console.error(`[api-error] method=${req.method} path=${safePath} name=${name} prismaCode=${prismaCode}${constraint}:`, err?.message || err);
   // body-parser rejects a body over the mounted limit; answering 413 keeps that
-  // a client problem instead of a mystery 500.
+  // a client problem instead of a mystery 500. A source/sync body is text, not
+  // a file upload — tell those callers the honest thing to do (upload the file
+  // so the server extracts it) instead of blaming the file size.
   if (err?.type === "entity.too.large") {
-    return res.status(413).json({ error: "That file is too large to upload" });
+    const isSourceText = /^\/api\/notes\/(?:sync|[^/]+\/source)(?:\/|$)/.test(req.path ?? "");
+    return res.status(413).json({
+      error: isSourceText
+        ? "That source text is too large to send — upload the file and Sua will extract it."
+        : "That file is too large to upload",
+    });
   }
   if (err?.status === 409 && err?.code === "ACCOUNT_CONFLICT") {
     return res.status(409).json({ error: "ACCOUNT_CONFLICT", message: err.message });
