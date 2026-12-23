@@ -22,7 +22,14 @@
 import { createHash } from "node:crypto";
 import { prisma } from "../config/prisma.js";
 import { withUser } from "./db.js";
-import { bulkModel, strongModel, chatCompletion, timeoutForDeadline, AiError } from "./ai.js";
+import {
+  bulkModel,
+  strongModel,
+  chatCompletion,
+  timeoutForDeadline,
+  xkiroMaxConcurrency,
+  AiError,
+} from "./ai.js";
 import {
   digestChunk,
   digestToText,
@@ -1067,7 +1074,6 @@ export async function reduceDigests({ job, digests, groups, sections, sourceType
   const summariesFor = {};
   const degraded = [];
   let firstDegradation = null;
-  let sectionsWithEntries = 0;
 
   const sectionPrompt = (index, count) =>
     reducePrompt({ course: courseContext, sourceType, groupIndex: index, groupCount: count });
@@ -1082,45 +1088,64 @@ export async function reduceDigests({ job, digests, groups, sections, sourceType
   const localSummary = (entries) =>
     entries.reduce((acc, entry) => (acc ? mergeSummaries(acc, entry) : entry), null);
 
-  for (const section of sections) {
-    const entries = groups
-      .filter((group) => group.sectionId === section.id)
-      .map((group) => digests[digestKey(group)])
-      .filter(Boolean);
-    if (!entries.length) continue;
-    sectionsWithEntries += 1;
-
-    // A finished section is skipped without a single call: its summary was
-    // persisted under a content-derived key, so a resume never re-merges it.
-    const doneKey = sectionSummaryKey(section, entries);
-    let summary = saved[doneKey];
-    if (!summary) {
-      try {
-        summary = await reduceLevel({
-          items: entries,
-          level: 0,
-          scope: `section:${section.id}`,
-          sourceType,
-          courseContext,
-          deps,
-          job,
-          saved,
-          promptFor: sectionPrompt,
-          stepFor: (level) => (level === 0 ? "reduce" : "reduce_wave"),
-        });
-      } catch (error) {
-        if (error?.yield || error?.cancelled || !isDegradableReduceError(error)) throw error;
-        summary = localSummary(entries);
-        degraded.push(section.title || section.id);
-        firstDegradation = firstDegradation ?? error;
-        console.warn(
-          `[reduce] section degraded job=${job.id} section=${section.id} items=${entries.length} code=${error?.kind ?? error?.name ?? "error"}`,
-        );
+  const sectionWork = sections
+    .map((section) => ({
+      section,
+      entries: groups
+        .filter((group) => group.sectionId === section.id)
+        .map((group) => digests[digestKey(group)])
+        .filter(Boolean),
+    }))
+    .filter(({ entries }) => entries.length);
+  const sectionsWithEntries = sectionWork.length;
+  const reduceConcurrency = Math.min(longDoc.reduceConcurrency, xkiroMaxConcurrency());
+  const sectionResults = await mapWithLimit(
+    sectionWork,
+    reduceConcurrency,
+    async ({ section, entries }) => {
+      // A finished section is skipped without a single call: its summary was
+      // persisted under a content-derived key, so a resume never re-merges it.
+      const doneKey = sectionSummaryKey(section, entries);
+      let summary = saved[doneKey];
+      let degradationError = null;
+      if (!summary) {
+        try {
+          summary = await reduceLevel({
+            items: entries,
+            level: 0,
+            scope: `section:${section.id}`,
+            sourceType,
+            courseContext,
+            deps,
+            job,
+            saved,
+            promptFor: sectionPrompt,
+            stepFor: (level) => (level === 0 ? "reduce" : "reduce_wave"),
+          });
+        } catch (error) {
+          if (error?.yield || error?.cancelled || !isDegradableReduceError(error)) throw error;
+          summary = localSummary(entries);
+          degradationError = error;
+        }
+        if (summary) {
+          summary = await patchReduceEntry(job, doneKey, summary, deps);
+          saved[doneKey] = summary;
+        }
       }
-      if (summary) {
-        summary = await patchReduceEntry(job, doneKey, summary, deps);
-        saved[doneKey] = summary;
-      }
+      return { section, entriesCount: entries.length, summary, degradationError };
+    },
+  );
+  // mapWithLimit returns results in outline order even though the provider
+  // calls finish out of order. Keep notices and failure selection stable.
+  for (const result of sectionResults) {
+    if (!result) continue;
+    const { section, entriesCount, summary, degradationError } = result;
+    if (degradationError) {
+      degraded.push(section.title || section.id);
+      firstDegradation = firstDegradation ?? degradationError;
+      console.warn(
+        `[reduce] section degraded job=${job.id} section=${section.id} items=${entriesCount} code=${degradationError?.kind ?? degradationError?.name ?? "error"}`,
+      );
     }
     if (summary) summariesFor[section.id] = { summary, section };
   }
@@ -1996,11 +2021,19 @@ export async function runLongDocJob({ job, note, kind, clerkId, deps, source: pr
   );
 
   // ---- Map -----------------------------------------------------------------
+  const mapStartedMs = Date.now();
   const map = await mapDigests({ job, groups, courseContext, sourceType, deps });
+  console.info(
+    `[long-doc] stage=map job=${job.id} groups=${groups.length} calls=${map.calls} ms=${Date.now() - mapStartedMs}`,
+  );
   await assertJobActive(job);
 
   // ---- Reduce ---------------------------------------------------------------
+  const reduceStartedMs = Date.now();
   const reduce = await reduceDigests({ job, digests: map.digests, groups, sections, sourceType, courseContext, deps });
+  console.info(
+    `[long-doc] stage=reduce job=${job.id} sections=${sections.length} concurrency=${Math.min(longDoc.reduceConcurrency, xkiroMaxConcurrency())} ms=${Date.now() - reduceStartedMs}`,
+  );
   await assertJobActive(job);
 
   const summaryList = reduce.summaryList.filter(Boolean);
@@ -2085,6 +2118,7 @@ export async function runLongDocJob({ job, note, kind, clerkId, deps, source: pr
       }
     : null;
 
+  const writeStartedMs = Date.now();
   const sectionResult = await writeSectionBodies({
     job,
     writes,
@@ -2094,6 +2128,9 @@ export async function runLongDocJob({ job, note, kind, clerkId, deps, source: pr
     deps,
     onSaved: partialWriter,
   });
+  console.info(
+    `[long-doc] stage=write job=${job.id} writes=${writes.length} written=${sectionResult.written} failed=${sectionResult.failed} ms=${Date.now() - writeStartedMs}`,
+  );
   await assertJobActive(job);
 
   const sectionNotices = notices.slice();
